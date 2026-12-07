@@ -384,6 +384,12 @@ class OpenAiTranslator extends Translator {
   /// not pay for a failed request first.
   bool _extrasRejected = false;
 
+  /// Set once a reply carries reasoning text. Some models think by default
+  /// even though their name gives no hint (DeepSeek's deepseek-flash, for
+  /// one), and a reply limit sized for the visible text would cut them off
+  /// while still thinking. Learned from the first reply, not guessed.
+  bool _seenReasoning = false;
+
   @override
   bool get supportsGlossary => true;
 
@@ -427,6 +433,7 @@ class OpenAiTranslator extends Translator {
     required List<GlossaryTerm> glossary,
   }) async {
     final bool plain = usePlainPrompt(settings);
+    final bool reasoning = _seenReasoning || looksLikeReasoning(settings.model);
 
     // Plain mode sends one user message and nothing else: these models have
     // no system prompt and ignore the previous-translation context.
@@ -448,7 +455,7 @@ class OpenAiTranslator extends Translator {
         chunk.length,
         settings.maxTokens,
         plain: plain,
-        reasoning: looksLikeReasoning(settings.model),
+        reasoning: reasoning,
       ),
       'messages': messages,
     };
@@ -491,6 +498,7 @@ class OpenAiTranslator extends Translator {
       final Object? thought = message['reasoning_content'] ?? message['reasoning'];
       hadReasoning = thought is String && thought.trim().isNotEmpty;
     }
+    if (hadReasoning) _seenReasoning = true;
 
     int tokensIn = 0;
     int tokensOut = 0;
@@ -513,11 +521,21 @@ class OpenAiTranslator extends Translator {
         );
       }
       if (finish == 'length') {
+        // A capped request that ran out while thinking: now that the model is
+        // known to reason, retry once with the full Max Tokens. The retry
+        // cannot loop, because the reasoning flag is set for it.
+        if (hadReasoning && !reasoning) {
+          return translate(
+            chunk: chunk,
+            previousTail: previousTail,
+            glossary: glossary,
+          );
+        }
         throw TrError(
           hadReasoning
               ? 'The model used its whole token limit thinking and wrote no '
-                  'translation. Use a non-reasoning model (for DeepSeek, '
-                  'deepseek-chat) or raise Max Tokens.'
+                  'translation. Raise Max Tokens (8000 or more for reasoning '
+                  'models) or lower Characters per chunk.'
               : 'The reply hit the token limit before any text appeared. Raise '
                   'Max Tokens or lower Characters per chunk.',
           fatal: true,
