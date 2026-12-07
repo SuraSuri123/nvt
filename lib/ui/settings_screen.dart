@@ -32,6 +32,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _testOk = false;
   bool _showKey = false;
   late String _promptMode;
+  late String _thinking;
 
   AppSettings get s => _svc.s;
 
@@ -46,6 +47,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _temperature = TextEditingController(text: p.temperature.toString());
     _maxTokens = TextEditingController(text: p.maxTokens.toString());
     _promptMode = p.promptMode;
+    _thinking = p.thinking;
     _chunk = TextEditingController(text: s.chunkChars.toString());
     _context = TextEditingController(text: s.contextChars.toString());
     _lanes = TextEditingController(text: s.concurrency.toString());
@@ -76,6 +78,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     p.temperature = double.tryParse(_temperature.text.trim()) ?? p.temperature;
     p.maxTokens = int.tryParse(_maxTokens.text.trim()) ?? p.maxTokens;
     p.promptMode = _promptMode;
+    p.thinking = _thinking;
 
     int chunk = int.tryParse(_chunk.text.trim()) ?? s.chunkChars;
     if (chunk < 400) chunk = 400;
@@ -107,6 +110,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _temperature.text = p.temperature.toString();
       _maxTokens.text = p.maxTokens.toString();
       _promptMode = p.promptMode;
+      _thinking = p.thinking;
       _testResult = '';
       _testOk = false;
     });
@@ -211,6 +215,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 ],
                 onChanged: (String? v) {
                   if (v != null) setState(() => _promptMode = v);
+                },
+              ),
+            ),
+          if (s.provider == TrProviderKind.openai)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: DropdownButtonFormField<String>(
+                value: _thinking,
+                decoration: InputDecoration(
+                  labelText: 'Thinking',
+                  border: const OutlineInputBorder(),
+                  helperText: _thinkingHelp(),
+                  helperMaxLines: 5,
+                ),
+                items: const <DropdownMenuItem<String>>[
+                  DropdownMenuItem<String>(value: 'auto', child: Text('Auto')),
+                  DropdownMenuItem<String>(value: 'off', child: Text('Off')),
+                  DropdownMenuItem<String>(value: 'low', child: Text('Low')),
+                  DropdownMenuItem<String>(value: 'default', child: Text('Model default')),
+                ],
+                onChanged: (String? v) {
+                  if (v != null) setState(() => _thinking = v);
                 },
               ),
             ),
@@ -341,6 +367,19 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ],
       ),
     );
+  }
+
+  String _thinkingHelp() {
+    final ProviderSettings probe = ProviderSettings.defaults(s.provider)
+      ..model = _model.text.trim()
+      ..thinking = _thinking;
+    final String mode = thinkingMode(probe);
+    final String now = _thinking == 'auto'
+        ? 'Auto is using ${mode == 'off' ? 'Off' : 'the model default'} for this model. '
+        : '';
+    return '${now}Reasoning models such as deepseek-flash think before they '
+        'answer, which is billed as output and rarely helps translation. Off is '
+        'cheapest and fastest. Servers that do not know the switch ignore it.';
   }
 
   /// Explains what the current selection will actually do for this model.
