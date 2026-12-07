@@ -244,6 +244,7 @@ class ProviderSettings {
     required this.temperature,
     required this.maxTokens,
     this.promptMode = 'auto',
+    this.thinking = 'auto',
   });
 
   String baseUrl;
@@ -257,6 +258,11 @@ class ProviderSettings {
   /// 'full' always sends glossary and context, 'plain' always sends the bare
   /// instruction those models were trained on.
   String promptMode;
+
+  /// Thinking for models that reason before answering: 'auto' turns it off
+  /// for DeepSeek and leaves other models alone, 'off', 'low', or 'default'
+  /// to send nothing and let the model decide.
+  String thinking;
 
   static ProviderSettings defaults(TrProviderKind kind) {
     switch (kind) {
@@ -298,6 +304,7 @@ class ProviderSettings {
         'temperature': temperature,
         'maxTokens': maxTokens,
         'promptMode': promptMode,
+        'thinking': thinking,
       };
 
   static ProviderSettings fromJson(Map<String, dynamic> j, TrProviderKind kind) {
@@ -310,6 +317,7 @@ class ProviderSettings {
       temperature: (j['temperature'] as num?)?.toDouble() ?? d.temperature,
       maxTokens: (j['maxTokens'] as num?)?.toInt() ?? d.maxTokens,
       promptMode: (j['promptMode'] as String?) ?? 'auto',
+      thinking: (j['thinking'] as String?) ?? 'auto',
     );
   }
 }
