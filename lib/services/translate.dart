@@ -148,6 +148,14 @@ final RegExp _reasoningModelName = RegExp(
   caseSensitive: false,
 );
 
+/// What to ask for: 'off', 'low' or 'default' (send nothing).
+String thinkingMode(ProviderSettings s) {
+  if (s.thinking != 'auto') return s.thinking;
+  // DeepSeek models think by default, which for translation mostly burns
+  // output tokens without improving the result.
+  return s.model.toLowerCase().contains('deepseek') ? 'off' : 'default';
+}
+
 /// Reasoning models spend part of the token limit thinking before they write.
 bool looksLikeReasoning(String model) => _reasoningModelName.hasMatch(model);
 
@@ -390,6 +398,9 @@ class OpenAiTranslator extends Translator {
   /// while still thinking. Learned from the first reply, not guessed.
   bool _seenReasoning = false;
 
+  /// Set once the server refuses the thinking fields, so they stop being sent.
+  bool _thinkingRejected = false;
+
   @override
   bool get supportsGlossary => true;
 
@@ -433,7 +444,9 @@ class OpenAiTranslator extends Translator {
     required List<GlossaryTerm> glossary,
   }) async {
     final bool plain = usePlainPrompt(settings);
-    final bool reasoning = _seenReasoning || looksLikeReasoning(settings.model);
+    final String thinking = _thinkingRejected ? 'default' : thinkingMode(settings);
+    final bool reasoning = _seenReasoning ||
+        (thinking != 'off' && looksLikeReasoning(settings.model));
 
     // Plain mode sends one user message and nothing else: these models have
     // no system prompt and ignore the previous-translation context.
@@ -459,6 +472,12 @@ class OpenAiTranslator extends Translator {
       ),
       'messages': messages,
     };
+    if (thinking == 'off') {
+      body['thinking'] = <String, String>{'type': 'disabled'};
+    } else if (thinking == 'low') {
+      body['thinking'] = <String, String>{'type': 'enabled'};
+      body['reasoning_effort'] = 'low';
+    }
     if (plain) {
       body['top_p'] = 0.6;
       if (!_extrasRejected) {
@@ -471,12 +490,23 @@ class OpenAiTranslator extends Translator {
     try {
       json = await _post(body);
     } on TrError catch (e) {
-      // Hosted endpoints may reject sampling fields they do not know. Local
-      // servers (vLLM, llama.cpp, LM Studio) accept them.
-      if (plain && !_extrasRejected && e.message.startsWith('HTTP 400')) {
-        _extrasRejected = true;
-        body.remove('top_k');
-        body.remove('repetition_penalty');
+      // Servers may reject fields they do not know: the extra sampling fields
+      // for small models, or DeepSeek's thinking switch on other providers.
+      // Drop them once, remember that, and retry.
+      final bool sentSampling = body.containsKey('top_k');
+      final bool sentThinking =
+          body.containsKey('thinking') || body.containsKey('reasoning_effort');
+      if (e.message.startsWith('HTTP 400') && (sentSampling || sentThinking)) {
+        if (sentSampling) {
+          _extrasRejected = true;
+          body.remove('top_k');
+          body.remove('repetition_penalty');
+        }
+        if (sentThinking) {
+          _thinkingRejected = true;
+          body.remove('thinking');
+          body.remove('reasoning_effort');
+        }
         json = await _post(body);
       } else {
         rethrow;
@@ -534,8 +564,8 @@ class OpenAiTranslator extends Translator {
         throw TrError(
           hadReasoning
               ? 'The model used its whole token limit thinking and wrote no '
-                  'translation. Raise Max Tokens (8000 or more for reasoning '
-                  'models) or lower Characters per chunk.'
+                  'translation. Set Thinking to Off in Settings, or raise Max '
+                  'Tokens (8000 or more for reasoning models).'
               : 'The reply hit the token limit before any text appeared. Raise '
                   'Max Tokens or lower Characters per chunk.',
           fatal: true,
