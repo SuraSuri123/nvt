@@ -414,6 +414,26 @@ class _TranslationScreenState extends State<TranslationScreen> {
               ],
             ),
           ),
+          if (_m.state.tokensIn > 5000 && _m.state.tokensOut > _m.state.tokensIn * 3)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: theme.colorScheme.tertiaryContainer,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Text(
+                'Tokens out are ${(_m.state.tokensOut / _m.state.tokensIn).toStringAsFixed(1)}x '
+                'tokens in. A translation should be close to 1x, so the model is '
+                'most likely thinking at length, or running on. Pause, then in '
+                'Settings set Thinking to Off (reasoning models) or Prompt style '
+                'to Plain (small translation models).',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onTertiaryContainer,
+                ),
+              ),
+            ),
           if (_m.state.suspect.isNotEmpty)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
