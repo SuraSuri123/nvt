@@ -23,13 +23,15 @@ import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.nio.charset.Charset
 import java.util.concurrent.Executors
 import java.util.zip.ZipFile
 
 class MainActivity : FlutterActivity() {
-
     private val channelName = "nvt/native"
     private val pickRequestCode = 7001
     private val treeRequestCode = 7002
@@ -76,6 +78,12 @@ class MainActivity : FlutterActivity() {
                     result.error("args", "bytes required", null); return
                 }
                 bg(result) { decodeBytes(bytes, name) }
+            }
+            "transcodeToUtf8" -> {
+                val path = call.argument<String>("path")
+                val name = call.argument<String>("charset") ?: "GB18030"
+                if (path == null) { result.error("args", "path required", null); return }
+                bg(result) { transcodeToUtf8(path, name) }
             }
             "zipList" -> {
                 val path = call.argument<String>("path")
@@ -132,8 +140,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    // ---------------------------------------------------------------- picking
-
     private fun pickFile(result: MethodChannel.Result) {
         if (pendingPick != null) {
             result.error("busy", "A file picker is already open", null)
@@ -180,11 +186,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    /// Walks a picked folder for readable books.
-    ///
-    /// DocumentFile.listFiles() issues one query per entry, which crawls on a
-    /// large folder, so this queries each directory's children directly and
-    /// walks breadth first with hard limits.
     private fun scanFolder(tree: String): List<HashMap<String, Any>> {
         val treeUri = Uri.parse(tree)
         val out = ArrayList<HashMap<String, Any>>()
@@ -233,8 +234,6 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             } catch (_: Throwable) {
-                // A folder that cannot be read is skipped rather than failing
-                // the whole scan.
             }
         }
         return out
@@ -251,8 +250,6 @@ class MainActivity : FlutterActivity() {
                 return
             }
             try {
-                // Persist the grant so the same folder can be rescanned later
-                // without asking again.
                 contentResolver.takePersistableUriPermission(
                     uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
@@ -296,8 +293,8 @@ class MainActivity : FlutterActivity() {
             }
         } catch (_: Throwable) {
         }
-        val safe = name.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        val target = File(cacheDir, "import_" + System.currentTimeMillis() + "_" + safe)
+        val ext = name.substringAfterLast('.', "").lowercase().filter { it.isLetterOrDigit() }.take(10)
+        val target = File(cacheDir, "import_" + System.nanoTime() + (if (ext.isEmpty()) "" else ".$ext"))
         contentResolver.openInputStream(uri).use { input ->
             if (input == null) throw IllegalStateException("Cannot open the selected file")
             FileOutputStream(target).use { output ->
@@ -317,7 +314,33 @@ class MainActivity : FlutterActivity() {
         return map
     }
 
-    // --------------------------------------------------------------- decoding
+    private fun transcodeToUtf8(path: String, charsetName: String): String {
+        val charset = try {
+            Charset.forName(charsetName)
+        } catch (t: Throwable) {
+            Charset.forName("GB18030")
+        }
+        val source = File(path)
+        if (!source.exists()) throw IllegalStateException("File not found")
+        val target = File(cacheDir, "utf8_" + System.nanoTime() + ".txt")
+        try {
+            InputStreamReader(FileInputStream(source), charset).use { reader ->
+                OutputStreamWriter(FileOutputStream(target), Charsets.UTF_8).use { writer ->
+                    val buffer = CharArray(64 * 1024)
+                    while (true) {
+                        val read = reader.read(buffer)
+                        if (read < 0) break
+                        writer.write(buffer, 0, read)
+                    }
+                    writer.flush()
+                }
+            }
+        } catch (t: Throwable) {
+            target.delete()
+            throw t
+        }
+        return target.absolutePath
+    }
 
     private fun decodeBytes(bytes: ByteArray, charsetName: String): String {
         val charset = try {
@@ -327,8 +350,6 @@ class MainActivity : FlutterActivity() {
         }
         return String(bytes, charset)
     }
-
-    // -------------------------------------------------------------------- zip
 
     private fun zipList(path: String): List<String> {
         val names = ArrayList<String>()
@@ -357,8 +378,6 @@ class MainActivity : FlutterActivity() {
             }
         }
     }
-
-    // -------------------------------------------------------------------- pdf
 
     @Synchronized
     private fun pdfOpen(path: String): Int {
@@ -414,8 +433,6 @@ class MainActivity : FlutterActivity() {
         pdfDescriptor = null
     }
 
-    // ------------------------------------------------------------- downloads
-
     private fun saveDownload(name: String, content: String): String {
         val values = ContentValues()
         values.put(MediaStore.Downloads.DISPLAY_NAME, name)
@@ -439,8 +456,6 @@ class MainActivity : FlutterActivity() {
         }
         return "Download/NVT/$name"
     }
-
-    // ------------------------------------------------------------- lifecycle
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

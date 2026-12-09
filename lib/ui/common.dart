@@ -1,12 +1,25 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-void snack(BuildContext context, String message) {
+void snack(
+  BuildContext context,
+  String message, {
+  String? actionLabel,
+  VoidCallback? onAction,
+}) {
   final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
   if (messenger == null) return;
+  SnackBarAction? action;
+  if (actionLabel != null && onAction != null) {
+    action = SnackBarAction(label: actionLabel, onPressed: onAction);
+  }
   messenger.hideCurrentSnackBar();
   messenger.showSnackBar(
-    SnackBar(content: Text(message), duration: const Duration(seconds: 3)),
+    SnackBar(
+      content: Text(message),
+      duration: Duration(seconds: action == null ? 3 : 8),
+      action: action,
+    ),
   );
 }
 
@@ -130,14 +143,6 @@ class EmptyState extends StatelessWidget {
   }
 }
 
-/// A one-field text prompt.
-///
-/// The dialog owns its controller and disposes it from its own [State], so the
-/// controller can never be torn down while the dialog is still on screen.
-/// Disposing a controller straight after `await showDialog(...)` looks correct
-/// but fires while the route is still animating out, which crashes the field.
-///
-/// Returns null when the user cancels, otherwise the trimmed text.
 Future<String?> promptText(
   BuildContext context, {
   required String title,
@@ -229,55 +234,48 @@ class _TextPromptState extends State<_TextPrompt> {
   }
 }
 
-/// Runs a long task behind a modal progress dialog.
-///
-/// The status notifier is deliberately not disposed: the dialog element is its
-/// only listener and dies with the route, so disposing here would race the
-/// exit animation the same way a dialog-owned controller would.
 Future<T> runWithProgress<T>(
   BuildContext context,
   String title,
   Future<T> Function(void Function(String)) task,
 ) async {
   final ValueNotifier<String> status = ValueNotifier<String>('Working…');
-  final NavigatorState navigator = Navigator.of(context);
-
-  showDialog<void>(
+  final NavigatorState navigator = Navigator.of(context, rootNavigator: true);
+  final DialogRoute<void> route = DialogRoute<void>(
     context: context,
     barrierDismissible: false,
-    builder: (BuildContext ctx) => AlertDialog(
-      title: Text(title),
-      content: Row(
-        children: <Widget>[
-          const SizedBox(
-            width: 20,
-            height: 20,
-            child: CircularProgressIndicator(strokeWidth: 2),
-          ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: ValueListenableBuilder<String>(
-              valueListenable: status,
-              builder: (BuildContext ctx, String value, Widget? _) => Text(value),
+    builder: (BuildContext ctx) => PopScope(
+      canPop: false,
+      child: AlertDialog(
+        title: Text(title),
+        content: Row(
+          children: <Widget>[
+            const SizedBox(
+              width: 20,
+              height: 20,
+              child: CircularProgressIndicator(strokeWidth: 2),
             ),
-          ),
-        ],
+            const SizedBox(width: 16),
+            Expanded(
+              child: ValueListenableBuilder<String>(
+                valueListenable: status,
+                builder: (BuildContext ctx, String value, Widget? _) => Text(value),
+              ),
+            ),
+          ],
+        ),
       ),
     ),
   );
+  navigator.push(route);
 
   try {
     return await task((String s) => status.value = s);
   } finally {
-    if (navigator.canPop()) navigator.pop();
+    if (route.isActive) navigator.removeRoute(route);
   }
 }
 
-/// Two-field dialog for a book's title and author.
-///
-/// Like the other dialogs here it owns its controllers and disposes them from
-/// its own State, so they cannot be torn down while the route animates out.
-/// Returns (title, author), or null when cancelled.
 Future<(String, String)?> promptTitleAuthor(
   BuildContext context, {
   required String title,

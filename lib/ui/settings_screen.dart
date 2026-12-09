@@ -68,7 +68,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.dispose();
   }
 
-  /// Copies the text fields back into the settings object.
   void _commit() {
     final ProviderSettings p = s.active;
     p.baseUrl = _url.text.trim();
@@ -168,11 +167,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
               },
             ),
           ),
-          _field(
-            controller: _url,
-            label: 'API URL',
-            hint: _urlHint(),
-            keyboard: TextInputType.url,
+          ValueListenableBuilder<TextEditingValue>(
+            valueListenable: _url,
+            builder: (BuildContext ctx, TextEditingValue value, Widget? _) => _field(
+              controller: _url,
+              label: 'API URL',
+              hint: _urlHint(),
+              keyboard: TextInputType.url,
+              warning: _cleartextWarning(value.text),
+            ),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
@@ -382,7 +385,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         'cheapest and fastest. Servers that do not know the switch ignore it.';
   }
 
-  /// Explains what the current selection will actually do for this model.
   String _promptHelp() {
     final ProviderSettings probe = ProviderSettings.defaults(s.provider)
       ..model = _model.text.trim()
@@ -401,6 +403,49 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return mode.isEmpty ? detail : '$mode $detail';
   }
 
+  String? _cleartextWarning(String text) {
+    final Uri? uri = Uri.tryParse(text.trim());
+    if (uri == null || uri.scheme.toLowerCase() != 'http') return null;
+    if (_isLocalHost(uri.host.toLowerCase())) return null;
+    return 'Not encrypted. Your API key and the book text are sent in plain '
+        'text and can be read on the network. Use https:// unless this server '
+        'is on your own network.';
+  }
+
+  static bool _isLocalHost(String host) {
+    if (host.isEmpty) return false;
+    if (host.contains(':')) {
+      return host == '::1' ||
+          host.startsWith('fc') ||
+          host.startsWith('fd') ||
+          host.startsWith('fe8') ||
+          host.startsWith('fe9') ||
+          host.startsWith('fea') ||
+          host.startsWith('feb');
+    }
+    final List<String> parts = host.split('.');
+    final RegExp octet = RegExp(r'^(0|[1-9][0-9]{0,2})$');
+    if (parts.length == 4 && parts.every(octet.hasMatch)) {
+      final List<int> o = parts.map(int.parse).toList();
+      if (o.any((int v) => v > 255)) return false;
+      return o[0] == 127 ||
+          o[0] == 10 ||
+          (o[0] == 192 && o[1] == 168) ||
+          (o[0] == 172 && o[1] >= 16 && o[1] <= 31) ||
+          (o[0] == 169 && o[1] == 254) ||
+          (o[0] == 100 && o[1] >= 64 && o[1] <= 127);
+    }
+    final RegExp numeric = RegExp(r'^(0x[0-9a-f]*|[0-9]+)$');
+    if (parts.every(numeric.hasMatch)) return false;
+    return !host.contains('.') ||
+        host == 'localhost' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.lan') ||
+        host.endsWith('.home.arpa') ||
+        host.endsWith('.internal');
+  }
+
   String _urlHint() {
     switch (s.provider) {
       case TrProviderKind.openai:
@@ -417,9 +462,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
     required String label,
     String? hint,
     String? helper,
+    String? warning,
     TextInputType keyboard = TextInputType.text,
     bool digitsOnly = false,
   }) {
+    final ThemeData theme = Theme.of(context);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
       child: TextField(
@@ -431,8 +478,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
-          helperText: helper,
+          helperText: warning ?? helper,
           helperMaxLines: 3,
+          helperStyle: warning == null
+              ? null
+              : theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
           border: const OutlineInputBorder(),
         ),
       ),

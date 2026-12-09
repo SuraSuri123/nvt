@@ -93,10 +93,8 @@ class BookMeta {
     return _totalCharsCache = sum;
   }
 
-  /// Call after replacing [chapterLens].
   void invalidateTotals() => _totalCharsCache = -1;
 
-  /// Rough reading progress as a fraction between 0 and 1.
   double get readFraction {
     if (format == BookFormat.pdf) {
       if (pdfPages <= 1) return 0;
@@ -157,8 +155,6 @@ class BookMeta {
   }
 }
 
-// ------------------------------------------------------------------ settings
-
 enum ReaderTheme { light, dark, sepia, custom }
 
 class ReaderSettings {
@@ -185,7 +181,6 @@ class ReaderSettings {
   bool keepAwake;
   bool autoReopen;
 
-  /// Show the English translation in the reader instead of the source.
   bool showTranslation;
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -254,14 +249,8 @@ class ProviderSettings {
   double temperature;
   int maxTokens;
 
-  /// 'auto' picks the plain prompt for small translation-only models,
-  /// 'full' always sends glossary and context, 'plain' always sends the bare
-  /// instruction those models were trained on.
   String promptMode;
 
-  /// Thinking for models that reason before answering: 'auto' turns it off
-  /// for DeepSeek and leaves other models alone, 'off', 'low', or 'default'
-  /// to send nothing and let the model decide.
   String thinking;
 
   static ProviderSettings defaults(TrProviderKind kind) {
@@ -340,8 +329,6 @@ class AppSettings {
   int contextChars;
   String lastBookId;
 
-  /// How many chapters translate at once. Chunks inside a chapter stay in
-  /// order, so the running context is never broken by this.
   int concurrency;
 
   ProviderSettings get active => providers[provider]!;
@@ -399,8 +386,6 @@ class AppSettings {
   }
 }
 
-// ------------------------------------------------------------------ glossary
-
 class GlossaryTerm {
   GlossaryTerm({
     required this.zh,
@@ -411,22 +396,14 @@ class GlossaryTerm {
   })  : aliases = aliases ?? <String>[],
         badForms = badForms ?? <String>[];
 
-  /// Primary Chinese form. Also the key this term is stored under.
   final String zh;
   String en;
   String category;
 
-  /// Other Chinese forms that mean the same thing: titles, nicknames, short
-  /// forms. They all translate to [en] so a character keeps one English name
-  /// however the source refers to them.
   List<String> aliases;
 
-  /// English spellings the model has used for this term by mistake. Recorded
-  /// when a consistency fix is applied, then substituted out of every future
-  /// chunk automatically so the same drift cannot come back.
   List<String> badForms;
 
-  /// Every Chinese form this term covers.
   List<String> get forms => <String>[zh, ...aliases];
 
   bool appearsIn(String text) {
@@ -467,7 +444,6 @@ class Glossary {
 
   static Glossary empty() => Glossary(<String, GlossaryTerm>{});
 
-  /// True when this Chinese form is already covered, as a key or as an alias.
   bool knows(String zh) {
     if (zh.isEmpty) return false;
     if (terms.containsKey(zh)) return true;
@@ -477,7 +453,6 @@ class Glossary {
     return false;
   }
 
-  /// The first spelling wins so a name never changes mid book.
   bool addIfNew(GlossaryTerm term) {
     if (term.zh.isEmpty || term.en.isEmpty) return false;
     if (knows(term.zh)) return false;
@@ -509,14 +484,11 @@ class Glossary {
   }
 }
 
-// ------------------------------------------------------------- job state
-
 enum TrStatus { idle, running, paused, error, done }
 
 class ChapterPlan {
   ChapterPlan({required this.cuts, required this.done});
 
-  /// Chunk boundaries: chunk i spans cuts[i] .. cuts[i + 1].
   final List<int> cuts;
   final List<bool> done;
 
@@ -537,7 +509,6 @@ class ChapterPlan {
 
   int _doneCharsCache = -1;
 
-  /// Characters covered by the chunks that are already translated.
   int get doneChars {
     if (_doneCharsCache >= 0) return _doneCharsCache;
     int n = 0;
@@ -547,7 +518,6 @@ class ChapterPlan {
     return _doneCharsCache = n;
   }
 
-  /// Call after flipping an entry in [done].
   void invalidate() {
     _doneCharsCache = -1;
     _doneCountCache = -1;
@@ -589,10 +559,8 @@ class JobState {
   TrStatus status;
   String lastError;
 
-  /// Chapters the user picked. Empty means the whole book.
   Set<int> selection;
 
-  /// Chunks whose reply still looked wrong after retrying, as "chapter:chunk".
   Set<String> suspect;
 
   static JobState empty(int chunkChars) => JobState(
@@ -609,7 +577,7 @@ class JobState {
 
   Map<String, dynamic> toJson() => <String, dynamic>{
         'chunkChars': chunkChars,
-        // JSON object keys must be strings.
+
         'chapters': <String, dynamic>{
           for (final MapEntry<int, ChapterPlan> e in chapters.entries)
             e.key.toString(): e.value.toJson(),
@@ -624,7 +592,6 @@ class JobState {
         'suspect': suspect.toList()..sort(),
       };
 
-  /// Chapters this job will actually work on, in order.
   List<int> targets(int chapterCount) {
     if (selection.isEmpty) {
       return List<int>.generate(chapterCount, (int i) => i);
@@ -635,7 +602,6 @@ class JobState {
     return out;
   }
 
-  /// Characters already translated across the given chapters.
   int doneCharsIn(Iterable<int> which) {
     int n = 0;
     for (final int c in which) {
@@ -646,7 +612,6 @@ class JobState {
 
   int _doneAllCache = -1;
 
-  /// Characters already translated anywhere in the book.
   int get doneCharsAll {
     if (_doneAllCache >= 0) return _doneAllCache;
     int n = 0;
@@ -656,7 +621,6 @@ class JobState {
     return _doneAllCache = n;
   }
 
-  /// Call whenever a chunk is marked done or a plan is replaced.
   void invalidateProgress() => _doneAllCache = -1;
 
   static JobState fromJson(Map<String, dynamic> j, int fallbackChunk) {

@@ -23,6 +23,8 @@ class _TranslationScreenState extends State<TranslationScreen> {
   final TranslationManager _m = TranslationManager.instance;
   bool _loading = true;
   bool _otherBook = false;
+  bool _loadInFlight = false;
+  String _loadError = '';
   bool _exporting = false;
 
   @override
@@ -39,24 +41,46 @@ class _TranslationScreenState extends State<TranslationScreen> {
   }
 
   void _onChange() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    if (_otherBook && _loadError.isEmpty && !_m.busy) _load();
   }
 
   Future<void> _load() async {
-    if (_m.busy && _m.bookId != widget.meta.id) {
-      setState(() {
-        _loading = false;
-        _otherBook = true;
-      });
-      return;
+    if (_loadInFlight) return;
+    _loadInFlight = true;
+    String error = '';
+    try {
+      if (_m.bookId != widget.meta.id) await _m.settle();
+      await _m.load(widget.meta);
+    } catch (e) {
+      error = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      _loadInFlight = false;
     }
-    await _m.load(widget.meta);
-    if (mounted) {
-      setState(() {
-        _loading = false;
-        _otherBook = false;
-      });
-    }
+    if (!mounted) return;
+    setState(() {
+      _loading = false;
+      _loadError = _ours ? '' : error;
+      _otherBook = !_ours;
+    });
+  }
+
+  void _retry() {
+    setState(() {
+      _loading = true;
+      _loadError = '';
+    });
+    _load();
+  }
+
+  bool get _ours => _m.bookId == widget.meta.id && _m.book != null;
+
+  bool _guard() {
+    if (_ours) return true;
+    setState(() => _otherBook = true);
+    if (!_m.busy) _load();
+    return false;
   }
 
   bool get _configured {
@@ -84,6 +108,16 @@ class _TranslationScreenState extends State<TranslationScreen> {
       }
       return;
     }
+    if (!mounted || !_guard()) return;
+    final BookMeta? book = _m.book;
+    if (book == null || book.chapterCount == 0) {
+      snack(context, 'This book has no chapters to translate.');
+      return;
+    }
+    if (_m.busy) {
+      snack(context, 'Translation is busy. Try again in a moment.');
+      return;
+    }
     await _m.start();
   }
 
@@ -100,7 +134,8 @@ class _TranslationScreenState extends State<TranslationScreen> {
   }
 
   Future<void> _editScope() async {
-    if (_m.isRunning) {
+    if (!_guard()) return;
+    if (_m.isRunning || _m.busy) {
       snack(context, 'Pause the job before changing which chapters it covers.');
       return;
     }
@@ -112,13 +147,19 @@ class _TranslationScreenState extends State<TranslationScreen> {
         ),
       ),
     );
-    if (picked == null || !mounted) return;
+    if (picked == null || !mounted || !_guard()) return;
     await _m.setSelection(picked);
     if (mounted) setState(() {});
   }
 
   Future<void> _redoFlagged() async {
+    if (!_guard()) return;
+    if (_m.busy) {
+      snack(context, 'Translation is busy. Try again in a moment.');
+      return;
+    }
     await _m.redoFlagged();
+    if (!mounted) return;
     await _start();
   }
 
@@ -131,9 +172,19 @@ class _TranslationScreenState extends State<TranslationScreen> {
       okLabel: 'Delete and reset',
       destructive: true,
     );
-    if (!ok) return;
-    await _m.reset();
-    if (mounted) snack(context, 'Translation progress cleared');
+    if (!ok || !mounted || !_guard()) return;
+    bool cleared = false;
+    try {
+      cleared = await _m.reset();
+    } catch (e) {
+      if (mounted) snack(context, 'Reset failed: ${e.toString().replaceFirst('Exception: ', '')}');
+      return;
+    }
+    if (!mounted) return;
+    snack(
+      context,
+      cleared ? 'Translation progress cleared' : 'Translation is busy. Nothing was deleted.',
+    );
   }
 
   @override
@@ -148,14 +199,35 @@ class _TranslationScreenState extends State<TranslationScreen> {
     }
 
     if (_otherBook) {
+      final bool otherRunning = _m.isRunning && _m.bookId != widget.meta.id;
       return Scaffold(
         appBar: AppBar(title: const Text('Translate')),
-        body: EmptyState(
-          icon: Icons.hourglass_bottom,
-          title: 'Another translation is running',
-          message: 'NVT translates one book at a time. '
-              'Stop the job for "${_m.book?.title ?? 'the other book'}" first, '
-              'then come back here.',
+        body: Center(
+          child: SingleChildScrollView(
+            child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            EmptyState(
+              icon: _loadError.isNotEmpty ? Icons.error_outline : Icons.hourglass_bottom,
+              title: _loadError.isNotEmpty
+                  ? 'Could not open this book'
+                  : otherRunning
+                      ? 'Another translation is running'
+                      : 'Translation is busy',
+              message: _loadError.isNotEmpty
+                  ? _loadError
+                  : otherRunning
+                      ? 'NVT translates one book at a time. Pause or stop the job for '
+                          '"${_m.book?.title ?? 'the other book'}" first. This screen '
+                          'opens by itself when it ends.'
+                      : 'Another task is still saving. This screen opens by itself '
+                          'when it is done.',
+            ),
+            FilledButton(onPressed: _retry, child: const Text('Try again')),
+            const SizedBox(height: 24),
+          ],
+            ),
+          ),
         ),
       );
     }
@@ -164,7 +236,7 @@ class _TranslationScreenState extends State<TranslationScreen> {
     final double fraction = _m.fraction;
     final int percent = (fraction * 100).round();
     final bool running = _m.isRunning;
-    // Start/Resume follows the current scope; export follows anything on disk.
+
     final bool anyDone = _m.charsDone > 0;
     final bool anyOnDisk = _m.state.doneCharsAll > 0;
 
@@ -374,7 +446,7 @@ class _TranslationScreenState extends State<TranslationScreen> {
                   FilledButton.icon(
                     icon: const Icon(Icons.play_arrow),
                     label: Text(anyDone ? 'Resume' : 'Start'),
-                    onPressed: _start,
+                    onPressed: _m.busy ? null : _start,
                   ),
                 if (running)
                   FilledButton.icon(
@@ -409,7 +481,7 @@ class _TranslationScreenState extends State<TranslationScreen> {
                 TextButton.icon(
                   icon: const Icon(Icons.restart_alt),
                   label: const Text('Reset'),
-                  onPressed: running ? null : _reset,
+                  onPressed: running || _m.busy ? null : _reset,
                 ),
               ],
             ),
@@ -462,8 +534,7 @@ class _TranslationScreenState extends State<TranslationScreen> {
               const SectionHeader('Chapters'),
             ]),
           ),
-          // Built lazily: with a thousand-chapter book, building every row on
-          // each progress notification is what makes the screen stutter.
+
           SliverList.builder(
             itemCount: widget.meta.chapterCount,
             itemBuilder: (BuildContext ctx, int index) {
@@ -521,7 +592,6 @@ class _TranslationScreenState extends State<TranslationScreen> {
     return n;
   }
 
-  /// Short human description of a partial selection, e.g. "ch. 4-9, 21".
   String _scopeSummary() {
     final List<int> list = _m.targets;
     if (list.isEmpty) return '';

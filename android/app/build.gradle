@@ -36,8 +36,6 @@ android {
         versionCode = flutterVersionCode.toInteger()
         versionName = flutterVersionName
 
-        // The UI is English only; this drops unused locale resources that come
-        // in through the AndroidX libraries the Flutter embedding depends on.
         resConfigs "en"
     }
 
@@ -49,7 +47,6 @@ android {
             proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
 
             ndk {
-                // Native symbols are not needed in the shipped APK.
                 debugSymbolLevel = "none"
             }
         }
@@ -73,7 +70,6 @@ android {
     }
 
     dependenciesInfo {
-        // Strips the dependency metadata blob appended to release APKs.
         includeInApk = false
         includeInBundle = false
     }
@@ -81,11 +77,8 @@ android {
     lint {
         checkReleaseBuilds = false
     }
-
 }
 
-// Kotlin 2.2 removed the old kotlinOptions DSL. The target has to match the
-// Java target above, otherwise the build fails with a JVM-target mismatch.
 kotlin {
     compilerOptions {
         jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)

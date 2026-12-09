@@ -2,7 +2,6 @@ import 'dart:typed_data';
 
 import '../core/native.dart';
 
-/// Keeps one PDF open at a time and caches a few rendered pages.
 class PdfService {
   PdfService._();
 
@@ -62,7 +61,6 @@ class PdfService {
     try {
       await Native.pdfClose();
     } catch (_) {
-      // Ignore.
     }
   }
 }

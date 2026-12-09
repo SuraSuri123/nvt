@@ -1,10 +1,9 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'native.dart';
 import 'util.dart';
-
-// ---------------------------------------------------------------- encoding
 
 bool _looksUtf8(Uint8List bytes) {
   try {
@@ -13,6 +12,72 @@ bool _looksUtf8(Uint8List bytes) {
   } catch (_) {
     return false;
   }
+}
+
+Uint8List _completeUtf8Prefix(Uint8List bytes) {
+  final int n = bytes.length;
+  for (int back = 1; back <= 4 && back <= n; back++) {
+    final int b = bytes[n - back];
+    if ((b & 0xC0) == 0x80) continue;
+    int need = 1;
+    if ((b & 0xE0) == 0xC0) {
+      need = 2;
+    } else if ((b & 0xF0) == 0xE0) {
+      need = 3;
+    } else if ((b & 0xF8) == 0xF0) {
+      need = 4;
+    }
+    if (back < need) return Uint8List.sublistView(bytes, 0, n - back);
+    return bytes;
+  }
+  return bytes;
+}
+
+Future<String> _pickLegacyCharset(Uint8List sample) async {
+  String gb = '';
+  String big5 = '';
+  try {
+    gb = await Native.decodeBytes(sample, 'GB18030');
+  } catch (_) {}
+  try {
+    big5 = await Native.decodeBytes(sample, 'Big5');
+  } catch (_) {}
+  return _cjkScore(big5) > _cjkScore(gb) + 0.05 ? 'Big5' : 'GB18030';
+}
+
+class FileEncoding {
+  const FileEncoding(this.charset, this.skipBytes);
+
+  final String charset;
+  final int skipBytes;
+
+  bool get isUtf8 => charset == 'UTF-8';
+}
+
+Future<FileEncoding> detectFileEncoding(String path) async {
+  const int sampleSize = 262144;
+  final RandomAccessFile raf = await File(path).open();
+  Uint8List sample;
+  int total;
+  try {
+    total = await raf.length();
+    sample = await raf.read(sampleSize);
+  } finally {
+    await raf.close();
+  }
+  if (sample.isEmpty) return const FileEncoding('UTF-8', 0);
+
+  if (sample.length >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF) {
+    return const FileEncoding('UTF-8', 3);
+  }
+  if (sample.length >= 2 &&
+      ((sample[0] == 0xFF && sample[1] == 0xFE) || (sample[0] == 0xFE && sample[1] == 0xFF))) {
+    return const FileEncoding('UTF-16', 0);
+  }
+
+  final Uint8List probe = total > sample.length ? _completeUtf8Prefix(sample) : sample;
+  if (_looksUtf8(probe)) return const FileEncoding('UTF-8', 0);
+  return FileEncoding(await _pickLegacyCharset(sample), 0);
 }
 
 double _cjkScore(String text) {
@@ -39,15 +104,13 @@ double _cjkScore(String text) {
   return good / (total + 1);
 }
 
-/// Detects the encoding of a Chinese text file and decodes it.
 Future<String> decodeAuto(Uint8List bytes) async {
   if (bytes.isEmpty) return '';
 
-  // UTF-8 BOM
   if (bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
     return utf8.decode(bytes.sublist(3), allowMalformed: true);
   }
-  // UTF-16 LE / BE BOM
+
   if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
     return _decodeUtf16(bytes.sublist(2), true);
   }
@@ -55,26 +118,15 @@ Future<String> decodeAuto(Uint8List bytes) async {
     return _decodeUtf16(bytes.sublist(2), false);
   }
 
-  final Uint8List sample =
-      bytes.length > 200000 ? Uint8List.sublistView(bytes, 0, 200000) : bytes;
+  final Uint8List sample = bytes.length > 200000
+      ? _completeUtf8Prefix(Uint8List.sublistView(bytes, 0, 200000))
+      : bytes;
 
   if (_looksUtf8(sample)) {
     return utf8.decode(bytes, allowMalformed: true);
   }
 
-  // Legacy Chinese encodings: compare GB18030 against Big5.
-  String gb = '';
-  String big5 = '';
-  try {
-    gb = await Native.decodeBytes(sample, 'GB18030');
-  } catch (_) {}
-  try {
-    big5 = await Native.decodeBytes(sample, 'Big5');
-  } catch (_) {}
-
-  final double gbScore = _cjkScore(gb);
-  final double big5Score = _cjkScore(big5);
-  final String charset = big5Score > gbScore + 0.05 ? 'Big5' : 'GB18030';
+  final String charset = await _pickLegacyCharset(sample);
   try {
     return await Native.decodeBytes(bytes, charset);
   } catch (_) {
@@ -92,8 +144,6 @@ String _decodeUtf16(Uint8List bytes, bool littleEndian) {
   }
   return String.fromCharCodes(units);
 }
-
-// ------------------------------------------------------------------- html
 
 const Map<String, String> _entities = <String, String>{
   'amp': '&',
@@ -132,7 +182,6 @@ String decodeEntities(String input) {
   });
 }
 
-/// Very small XHTML to plain text conversion, good enough for EPUB chapters.
 String htmlToText(String html) {
   String s = html;
   s = s.replaceAll(RegExp(r'<\s*(script|style|head)[^>]*>[\s\S]*?<\s*/\s*\1\s*>',
@@ -164,9 +213,6 @@ String htmlToText(String html) {
   return out.toString().trim();
 }
 
-// -------------------------------------------------------------- xml helpers
-
-/// Reads an attribute value handling both quote styles.
 String? attrOf(String tag, String name) {
   final RegExp re = RegExp('$name\\s*=\\s*("([^"]*)"|\'([^\']*)\')',
       caseSensitive: false);
@@ -186,7 +232,6 @@ String resolveHref(String basePath, String href) {
   try {
     h = Uri.decodeComponent(h);
   } catch (_) {
-    // Keep as-is.
   }
   if (h.startsWith('/')) h = h.substring(1);
   final List<String> baseParts = basePath.split('/');
@@ -202,8 +247,6 @@ String resolveHref(String basePath, String href) {
   return baseParts.join('/');
 }
 
-// ------------------------------------------------------------- chapter split
-
 final RegExp _chapterRe = RegExp(
   r'^[ \t\u3000]*('
   r'第[0-9零一二三四五六七八九十百千两]{1,12}[章卷回节節部集篇]'
@@ -216,18 +259,18 @@ final RegExp _chapterRe = RegExp(
 
 final RegExp _mdHeadingRe = RegExp(r'^#{1,6}[ \t]+([^\n]{1,80})$', multiLine: true);
 
-/// Volume banners such as "第一卷 序章" match the chapter pattern but carry no
-/// body text. Folding them into the chapter that follows avoids 10-character
-/// chapters, each of which would otherwise cost its own translation request.
-List<(String, String)> _mergeStubs(List<(String, String)> input) {
+typedef ChapterBound = (String, int, int);
+
+List<ChapterBound> _mergeStubs(String text, List<ChapterBound> input) {
   const int minBody = 40;
-  final List<(String, String)> out = <(String, String)>[];
+  final List<ChapterBound> out = <ChapterBound>[];
   int i = 0;
   while (i < input.length) {
-    final (String, String) current = input[i];
-    if (current.$2.trim().length < minBody && i + 1 < input.length) {
-      final (String, String) next = input[i + 1];
-      out.add((current.$1, '${current.$2.trim()}\n\n${next.$2.trim()}'));
+    final ChapterBound current = input[i];
+    final int length = text.substring(current.$2, current.$3).trim().length;
+    if (length < minBody && i + 1 < input.length) {
+      final ChapterBound next = input[i + 1];
+      out.add((current.$1, current.$2, next.$3));
       i += 2;
       continue;
     }
@@ -237,53 +280,72 @@ List<(String, String)> _mergeStubs(List<(String, String)> input) {
   return out;
 }
 
-class SplitInput {
-  const SplitInput(this.text, this.isMarkdown, this.fallbackTitle);
-  final String text;
-  final bool isMarkdown;
-  final String fallbackTitle;
+bool _hasText(String text, int start, int end) =>
+    text.substring(start, end).trim().isNotEmpty;
+
+List<ChapterBound> capBounds(String text, List<ChapterBound> bounds, {int maxChars = 60000}) {
+  const int target = 9000;
+  final List<ChapterBound> out = <ChapterBound>[];
+  for (final ChapterBound b in bounds) {
+    if (b.$3 - b.$2 <= maxChars) {
+      out.add(b);
+      continue;
+    }
+    int pos = b.$2;
+    int part = 1;
+    while (pos < b.$3) {
+      int end = pos + target;
+      if (end >= b.$3) {
+        end = b.$3;
+      } else {
+        final int nl = text.lastIndexOf('\n', end);
+        end = nl > pos + (target ~/ 2) ? nl + 1 : safeCut(text, end);
+        if (end <= pos) end = b.$3;
+      }
+      if (_hasText(text, pos, end)) {
+        out.add((part == 1 ? b.$1 : '${b.$1} ($part)', pos, end));
+        part++;
+      }
+      pos = end;
+    }
+  }
+  return out;
 }
 
-/// Splits a whole book into (title, body) chapters. Runs inside an isolate.
-List<(String, String)> splitChaptersImpl(SplitInput input) {
-  final String text = input.text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-  final List<(String, String)> out = <(String, String)>[];
+List<ChapterBound> splitBounds(String text, bool isMarkdown, String fallbackTitle) {
+  final List<ChapterBound> out = <ChapterBound>[];
 
-  if (input.isMarkdown) {
+  if (isMarkdown) {
     final List<Match> heads = _mdHeadingRe.allMatches(text).toList();
     if (heads.length >= 2) {
       for (int i = 0; i < heads.length; i++) {
         final int start = heads[i].start;
         final int end = i + 1 < heads.length ? heads[i + 1].start : text.length;
+        if (!_hasText(text, start, end)) continue;
         final String title = heads[i].group(1)!.trim();
-        final String body = text.substring(start, end).trim();
-        if (body.isEmpty) continue;
-        out.add((title.isEmpty ? 'Section ${i + 1}' : title, body));
+        out.add((title.isEmpty ? 'Section ${i + 1}' : title, start, end));
       }
-      if (out.isNotEmpty) return _mergeStubs(out);
+      if (out.isNotEmpty) return capBounds(text, _mergeStubs(text, out));
     }
   }
 
   final List<Match> matches = _chapterRe.allMatches(text).toList();
   if (matches.length >= 3) {
     final int firstStart = matches.first.start;
-    if (firstStart > 40) {
-      final String head = text.substring(0, firstStart).trim();
-      if (head.isNotEmpty) out.add(('Front matter', head));
+    if (firstStart > 40 && _hasText(text, 0, firstStart)) {
+      out.add(('Front matter', 0, firstStart));
     }
     for (int i = 0; i < matches.length; i++) {
       final int start = matches[i].start;
       final int end = i + 1 < matches.length ? matches[i + 1].start : text.length;
-      final String body = text.substring(start, end).trim();
-      if (body.isEmpty) continue;
+      if (!_hasText(text, start, end)) continue;
       String title = matches[i].group(0)!.trim();
       if (title.length > 60) title = title.substring(0, 60);
-      out.add((title, body));
+      out.add((title, start, end));
     }
-    if (out.isNotEmpty) return _mergeStubs(out);
+    if (out.isNotEmpty) return capBounds(text, _mergeStubs(text, out));
   }
 
-  // Fallback: fixed size blocks cut at a line break.
   const int target = 9000;
   int pos = 0;
   int index = 1;
@@ -299,23 +361,70 @@ List<(String, String)> splitChaptersImpl(SplitInput input) {
         end = safeCut(text, end);
       }
     }
-    final String body = text.substring(pos, end).trim();
-    if (body.isNotEmpty) {
-      out.add(('${input.fallbackTitle} $index', body));
+    if (_hasText(text, pos, end)) {
+      out.add(('$fallbackTitle $index', pos, end));
       index++;
     }
     pos = end;
   }
-
-  if (out.isEmpty && text.trim().isNotEmpty) {
-    out.add((input.fallbackTitle, text.trim()));
-  }
   return out;
 }
 
-// -------------------------------------------------------------- chunk cuts
+class TextImportJob {
+  const TextImportJob({
+    required this.sourcePath,
+    required this.skipBytes,
+    required this.chaptersDir,
+    required this.isMarkdown,
+    required this.fallbackTitle,
+  });
 
-/// Computes chunk boundaries for one chapter, preferring paragraph breaks.
+  final String sourcePath;
+  final int skipBytes;
+  final String chaptersDir;
+  final bool isMarkdown;
+  final String fallbackTitle;
+}
+
+Future<String> _readUtf8Normalized(String path, int skipBytes) async {
+  final StringBuffer buffer = StringBuffer();
+  bool pendingCr = false;
+  await for (final String part in File(path)
+      .openRead(skipBytes)
+      .transform(const Utf8Decoder(allowMalformed: true))) {
+    String s = part;
+    if (pendingCr) {
+      s = '\r$s';
+      pendingCr = false;
+    }
+    if (s.endsWith('\r')) {
+      pendingCr = true;
+      s = s.substring(0, s.length - 1);
+    }
+    buffer.write(s.replaceAll('\r\n', '\n').replaceAll('\r', '\n'));
+  }
+  if (pendingCr) buffer.write('\n');
+  return buffer.toString();
+}
+
+Future<(List<String>, List<int>)> importTextFile(TextImportJob job) async {
+  String text = await _readUtf8Normalized(job.sourcePath, job.skipBytes);
+  if (text.isNotEmpty && text.codeUnitAt(0) == 0xFEFF) text = text.substring(1);
+
+  final List<ChapterBound> bounds = splitBounds(text, job.isMarkdown, job.fallbackTitle);
+  final List<String> titles = <String>[];
+  final List<int> lens = <int>[];
+  for (final ChapterBound b in bounds) {
+    final String body = text.substring(b.$2, b.$3).trim();
+    if (body.isEmpty) continue;
+    final int index = titles.length;
+    await writeTextAtomic(pjoin(job.chaptersDir, chapterFileName(index)), body);
+    titles.add(b.$1);
+    lens.add(body.length);
+  }
+  return (titles, lens);
+}
+
 List<int> computeCuts(String text, int chunkChars) {
   final List<int> cuts = <int>[];
   final int size = chunkChars < 400 ? 400 : chunkChars;

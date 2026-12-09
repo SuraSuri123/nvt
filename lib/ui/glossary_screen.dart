@@ -1,11 +1,14 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 
 import '../core/native.dart';
+import '../core/util.dart';
 import '../models.dart';
 import '../services/glossary_tools.dart';
 import '../services/library.dart';
 import '../services/tr_manager.dart';
 import 'common.dart';
+import 'paginator.dart';
 
 const List<String> _categories = <String>[
   'name',
@@ -26,15 +29,221 @@ class GlossaryScreen extends StatefulWidget {
   State<GlossaryScreen> createState() => _GlossaryScreenState();
 }
 
+Future<int?> _applyChange({
+  required BuildContext context,
+  required BookMeta meta,
+  required String label,
+  required String progressTitle,
+  required void Function(Glossary glossary) mutate,
+  List<Rewrite> Function(Glossary glossary)? rewrites,
+  required String Function(int changed) doneMessage,
+  VoidCallback? onUndone,
+}) async {
+  final TranslationManager m = TranslationManager.instance;
+  if (m.bookId != meta.id) {
+    snack(context, 'Open this book in Translate first.');
+    return null;
+  }
+  if (m.busy) {
+    snack(context, 'Translation is busy. Pause it and try again.');
+    return null;
+  }
+  final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
+
+  bool rolledBack = false;
+  int? changed;
+  try {
+    changed = await runWithProgress<int?>(
+      context,
+      progressTitle,
+      (void Function(String) report) => m.exclusive<int>(() async {
+        try {
+          await GlossaryTools.beginUndo(meta.id, label, m.glossary);
+        } catch (_) {
+          rolledBack = true;
+          rethrow;
+        }
+        try {
+          mutate(m.glossary);
+          await m.saveGlossary();
+          final List<Rewrite> edits =
+              rewrites == null ? const <Rewrite>[] : rewrites(m.glossary);
+          if (edits.isEmpty) return 0;
+          final int n = await GlossaryTools.rewrite(
+            meta: meta,
+            state: m.state,
+            edits: edits,
+            readChapter: (int c) => LibraryService.i.readChapter(meta.id, c),
+            glossary: m.glossary,
+            progress: report,
+          );
+          if (n > 0) _forgetCachedText(meta.id);
+          return n;
+        } catch (_) {
+          final Glossary? snapshot = await GlossaryTools.readUndoGlossary(meta.id);
+          if (snapshot != null) {
+            final int restored = await GlossaryTools.undo(meta.id);
+            m.glossary = snapshot;
+            if (restored > 0) _forgetCachedText(meta.id);
+            rolledBack = true;
+          }
+          rethrow;
+        }
+      }),
+    );
+  } catch (e) {
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(SnackBar(
+      content: Text(rolledBack
+          ? 'Nothing was changed, but the earlier undo step is gone: $e'
+          : 'Failed: $e. Check the glossary, or use Undo from the menu.'),
+    ));
+    return null;
+  }
+
+  if (changed == null) {
+    messenger?.hideCurrentSnackBar();
+    messenger?.showSnackBar(
+      const SnackBar(content: Text('Translation is busy. Pause it and try again.')),
+    );
+    return null;
+  }
+
+  if (messenger != null) {
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(doneMessage(changed)),
+        duration: const Duration(seconds: 8),
+        action: SnackBarAction(
+          label: 'Undo',
+          onPressed: () => _undoLast(messenger, meta.id, onUndone),
+        ),
+      ),
+    );
+  }
+  return changed;
+}
+
+void _forgetCachedText(String bookId) {
+  LibraryService.i.invalidateTranslatedFraction(bookId);
+  PaginationCache.clearBook(bookId);
+}
+
+bool _glossaryReady(BuildContext context, String bookId) {
+  final TranslationManager m = TranslationManager.instance;
+  if (m.bookId != bookId) {
+    snack(context, 'Open this book in Translate first.');
+    return false;
+  }
+  if (m.busy) {
+    snack(context, 'Translation is busy. Pause it and try again.');
+    return false;
+  }
+  return true;
+}
+
+bool _sameTerm(GlossaryTerm a, GlossaryTerm b) =>
+    a.zh == b.zh &&
+    a.en == b.en &&
+    a.category == b.category &&
+    listEquals(a.aliases, b.aliases) &&
+    listEquals(a.badForms, b.badForms);
+
+Future<void> _undoLast(
+  ScaffoldMessengerState messenger,
+  String bookId,
+  VoidCallback? onUndone,
+) async {
+  void show(String text) {
+    messenger.hideCurrentSnackBar();
+    messenger.showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  if (TranslationManager.instance.bookId != bookId) {
+    show('Open that book\'s glossary to undo this change.');
+    return;
+  }
+
+  try {
+    final int? restored = await TranslationManager.instance.undoLastRewrite();
+    if (restored == null) {
+      show('Translation is busy. Pause it and try again.');
+      return;
+    }
+    if (restored < 0) {
+      show('Nothing to undo. Starting a translation clears the undo step.');
+      return;
+    }
+    if (restored > 0) PaginationCache.clearBook(bookId);
+    onUndone?.call();
+    show(restored == 0
+        ? 'Undone.'
+        : 'Undone. Restored $restored chunk${restored == 1 ? '' : 's'}.');
+  } catch (e) {
+    show('Undo failed: $e');
+  }
+}
+
+String _chunks(int n) => '$n chunk${n == 1 ? '' : 's'}';
+
 class _GlossaryScreenState extends State<GlossaryScreen> {
   final TranslationManager _m = TranslationManager.instance;
   final TextEditingController _filter = TextEditingController();
   String _query = '';
+  bool _canUndo = false;
+  String _undoLabel = '';
+  bool _undoCheckQueued = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _m.addListener(_onManager);
+    _refreshUndo();
+  }
 
   @override
   void dispose() {
+    _m.removeListener(_onManager);
     _filter.dispose();
     super.dispose();
+  }
+
+  int _seenTerms = -1;
+  bool _undoRecheck = false;
+
+  void _onManager() {
+    _chunkCountCache = -1;
+    if (!mounted) return;
+    final int terms = _m.glossary.terms.length;
+    if (_m.isRunning && terms == _seenTerms) return;
+    _seenTerms = terms;
+    setState(() {});
+    if (!_m.isRunning) _refreshUndo();
+  }
+
+  Future<void> _refreshUndo() async {
+    if (_undoCheckQueued) {
+      _undoRecheck = true;
+      return;
+    }
+    _undoCheckQueued = true;
+    try {
+      do {
+        _undoRecheck = false;
+        final bool can = await GlossaryTools.hasUndo(widget.meta.id);
+        final String label = can ? await GlossaryTools.undoLabel(widget.meta.id) : '';
+        if (!mounted) return;
+        if (can != _canUndo || label != _undoLabel) {
+          setState(() {
+            _canUndo = can;
+            _undoLabel = label;
+          });
+        }
+      } while (_undoRecheck);
+    } finally {
+      _undoCheckQueued = false;
+    }
   }
 
   Glossary get _g => _m.glossary;
@@ -50,74 +259,57 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
     return _chunkCountCache = n;
   }
 
-  // ------------------------------------------------------------- add / edit
-
   Future<void> _edit({GlossaryTerm? existing}) async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     final GlossaryTerm? result = await showDialog<GlossaryTerm>(
       context: context,
       builder: (BuildContext ctx) => _TermDialog(existing: existing),
     );
     if (result == null || !mounted) return;
     if (result.zh.isEmpty || result.en.isEmpty) return;
-
-    final String? previousEn = existing?.en;
-    _g.terms[result.zh] = result;
-    await _m.saveGlossary();
-    if (!mounted) return;
-    setState(() {});
-
-    if (previousEn != null && previousEn != result.en) {
-      await _offerRewrite(previousEn, result.en);
-    }
-  }
-
-  /// Editing a name only changes what future chunks are told, so offer to fix
-  /// the chapters that are already translated.
-  Future<void> _offerRewrite(String oldEn, String newEn) async {
-    final int chunks = _translatedChunks;
-    if (chunks == 0) return;
-    if (_m.isRunning) {
-      snack(context, 'Renamed. Pause the job to also update finished chapters.');
+    if (existing != null && _sameTerm(existing, result)) return;
+    if (existing == null && _g.knows(result.zh)) {
+      snack(context, '${result.zh} is already in the glossary. Edit that entry instead.');
       return;
     }
 
-    final bool ok = await confirm(
-      context,
-      title: 'Update finished chapters?',
-      message: '"$oldEn" was changed to "$newEn". '
-          'Rewrite it in the $chunks chunk${chunks == 1 ? '' : 's'} already '
-          'translated so the whole book matches?',
-      okLabel: 'Rewrite',
-    );
-    if (!ok || !mounted) return;
-
-    int changed = 0;
-    try {
-      changed = await runWithProgress<int>(
+    final String oldEn = existing?.en ?? '';
+    bool rewrite = false;
+    if (oldEn.isNotEmpty && oldEn != result.en && _translatedChunks > 0) {
+      rewrite = await confirm(
         context,
-        'Updating translations',
-        (void Function(String) report) => GlossaryTools.renameInTranslations(
-          bookId: widget.meta.id,
-          meta: widget.meta,
-          state: _m.state,
-          oldEn: oldEn,
-          newEn: newEn,
-          progress: report,
-        ),
+        title: 'Update finished chapters too?',
+        message: '"$oldEn" becomes "${result.en}" in finished chunks whose Chinese '
+            'text contains ${result.zh} or its other forms. Cancel changes the '
+            'glossary only, for chapters translated from now on. Either way you '
+            'can undo it.',
+        okLabel: 'Update chapters',
       );
-    } catch (e) {
-      if (mounted) snack(context, 'Could not update translations: $e');
-      return;
+      if (!mounted) return;
     }
-    if (!mounted) return;
-    snack(context, changed == 0
-        ? 'No finished chunk contained that name.'
-        : 'Updated $changed chunk${changed == 1 ? '' : 's'}.');
-  }
 
-  // ----------------------------------------------------------------- merge
+    await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: existing == null ? 'Add ${result.zh}' : 'Edit ${result.zh}',
+      progressTitle: rewrite ? 'Updating translations' : 'Saving',
+      mutate: (Glossary g) => g.terms[result.zh] = result,
+      rewrites: rewrite
+          ? (Glossary g) => <Rewrite>[
+                Rewrite(from: oldEn, to: result.en, forms: result.forms),
+              ]
+          : null,
+      doneMessage: (int n) => rewrite
+          ? 'Saved. Updated ${_chunks(n)}.'
+          : existing == null
+              ? 'Added ${result.zh}.'
+              : 'Saved.',
+    );
+    _refreshUndo();
+  }
 
   Future<void> _merge(GlossaryTerm source) async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     final GlossaryTerm? target = await Navigator.of(context).push<GlossaryTerm>(
       MaterialPageRoute<GlossaryTerm>(
         builder: (_) => _MergeTargetScreen(glossary: _g, source: source),
@@ -126,26 +318,84 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
     if (target == null || !mounted) return;
     if (target.zh == source.zh) return;
 
+    final String sourceZh = source.zh;
+    final String targetZh = target.zh;
     final String oldEn = source.en;
+    final String newEn = target.en;
+    final List<String> sourceForms = List<String>.of(source.forms);
+    final List<String> sourceBad = List<String>.of(source.badForms);
 
-    // Every Chinese form the source covered now points at the target.
-    for (final String form in source.forms) {
-      if (form != target.zh && !target.aliases.contains(form)) {
-        target.aliases.add(form);
-      }
+    bool rewrite = false;
+    if (oldEn != newEn && _translatedChunks > 0) {
+      rewrite = await confirm(
+        context,
+        title: 'Update finished chapters too?',
+        message: '$sourceZh becomes another form of $targetZh. "$oldEn" becomes '
+            '"$newEn" in finished chunks whose Chinese text contains $sourceZh. '
+            'Cancel merges the glossary only. Either way you can undo it.',
+        okLabel: 'Update chapters',
+      );
+      if (!mounted) return;
     }
-    _g.terms.remove(source.zh);
-    await _m.saveGlossary();
-    if (!mounted) return;
-    setState(() {});
-    snack(context, '${source.zh} merged into ${target.en}');
 
-    if (oldEn != target.en) {
-      await _offerRewrite(oldEn, target.en);
-    }
+    await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Merge $sourceZh into $targetZh',
+      progressTitle: rewrite ? 'Updating translations' : 'Saving',
+      mutate: (Glossary g) {
+        final GlossaryTerm? into = g.terms[targetZh];
+        if (into == null) return;
+        for (final String form in sourceForms) {
+          if (form != into.zh && !into.aliases.contains(form)) into.aliases.add(form);
+        }
+        for (final String bad in <String>[...sourceBad, oldEn]) {
+          if (bad.isNotEmpty && bad != into.en && !into.badForms.contains(bad)) {
+            into.badForms.add(bad);
+          }
+        }
+        g.terms.remove(sourceZh);
+      },
+      rewrites: rewrite
+          ? (Glossary g) => <Rewrite>[Rewrite(from: oldEn, to: newEn, forms: sourceForms)]
+          : null,
+      doneMessage: (int n) => rewrite
+          ? '$sourceZh merged into $newEn. Updated ${_chunks(n)}.'
+          : '$sourceZh merged into $newEn.',
+    );
+    _refreshUndo();
   }
 
-  // -------------------------------------------------------- import / export
+  Future<void> _delete(GlossaryTerm t) async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
+    final String zh = t.zh;
+    await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Delete $zh',
+      progressTitle: 'Saving',
+      mutate: (Glossary g) => g.terms.remove(zh),
+      doneMessage: (int n) => 'Deleted $zh.',
+    );
+    _refreshUndo();
+  }
+
+  Future<void> _undo() async {
+    final bool ok = await confirm(
+      context,
+      title: 'Undo last change?',
+      message: _undoLabel.isEmpty
+          ? 'The glossary and any chapters it rewrote go back to how they were.'
+          : '"$_undoLabel" is reversed. The glossary and any chapters it '
+              'rewrote go back to how they were.',
+      okLabel: 'Undo',
+    );
+    if (!ok || !mounted) return;
+    final ScaffoldMessengerState? messenger = ScaffoldMessenger.maybeOf(context);
+    if (messenger == null) return;
+    await _undoLast(messenger, widget.meta.id, null);
+    _refreshUndo();
+  }
 
   Future<void> _export() async {
     try {
@@ -157,6 +407,7 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
   }
 
   Future<void> _import() async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     PickedFile? picked;
     try {
       picked = await Native.pickFile();
@@ -164,7 +415,11 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
       if (mounted) snack(context, 'Could not open the file picker.');
       return;
     }
-    if (picked == null || !mounted) return;
+    if (picked == null) return;
+    if (!mounted) {
+      await deleteFileIfExists(picked.path);
+      return;
+    }
 
     List<GlossaryTerm> incoming;
     try {
@@ -172,6 +427,8 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
     } catch (e) {
       if (mounted) snack(context, e.toString().replaceFirst('Exception: ', ''));
       return;
+    } finally {
+      await deleteFileIfExists(picked.path);
     }
     if (!mounted) return;
 
@@ -182,7 +439,7 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
         content: const Text(
           'Keep mine wins on any conflict, which protects spellings already '
           'used in finished chapters. Overwrite replaces them with the '
-          'imported spelling.',
+          'imported spelling. Either way you can undo it.',
         ),
         actions: <Widget>[
           TextButton(
@@ -202,15 +459,18 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
     );
     if (mode == null || !mounted) return;
 
-    final (int, int) counts =
-        GlossaryTools.merge(_g, incoming, overwrite: mode == 'overwrite');
-    await _m.saveGlossary();
-    if (!mounted) return;
-    setState(() {});
-    snack(context, '${counts.$1} added, ${counts.$2} updated');
+    (int, int) counts = (0, 0);
+    await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Import ${incoming.length} terms',
+      progressTitle: 'Importing',
+      mutate: (Glossary g) =>
+          counts = GlossaryTools.merge(g, incoming, overwrite: mode == 'overwrite'),
+      doneMessage: (int n) => '${counts.$1} added, ${counts.$2} updated.',
+    );
+    _refreshUndo();
   }
-
-  // ------------------------------------------------------------- consistency
 
   Future<void> _check() async {
     final List<GlossaryIssue> quick = GlossaryTools.quickCheck(_g);
@@ -257,9 +517,8 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
       ),
     );
     if (mounted) setState(() {});
+    _refreshUndo();
   }
-
-  // ------------------------------------------------------------------- build
 
   @override
   Widget build(BuildContext context) {
@@ -286,6 +545,9 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
           PopupMenuButton<String>(
             onSelected: (String value) {
               switch (value) {
+                case 'undo':
+                  _undo();
+                  break;
                 case 'import':
                   _import();
                   break;
@@ -295,6 +557,11 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
               }
             },
             itemBuilder: (BuildContext ctx) => <PopupMenuEntry<String>>[
+              PopupMenuItem<String>(
+                value: 'undo',
+                enabled: _canUndo && !_m.busy,
+                child: Text(_undoLabel.isEmpty ? 'Undo last change' : 'Undo: $_undoLabel'),
+              ),
               const PopupMenuItem<String>(
                 value: 'import',
                 child: Text('Import from file'),
@@ -341,16 +608,19 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
               separatorBuilder: (_, __) => const Divider(height: 1),
               itemBuilder: (BuildContext ctx, int index) {
                 final GlossaryTerm t = terms[index];
+                final List<String> notes = <String>[
+                  t.category,
+                  if (t.aliases.isNotEmpty) 'also ${t.aliases.join(', ')}',
+                  if (t.badForms.isNotEmpty) 'fixes ${t.badForms.join(', ')}',
+                ];
                 return ListTile(
                   dense: true,
                   title: Text('${t.zh}  →  ${t.en}'),
                   subtitle: Text(
-                    t.aliases.isEmpty
-                        ? t.category
-                        : '${t.category} · also ${t.aliases.join(', ')}',
+                    notes.join(' · '),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: t.aliases.isEmpty
+                    style: notes.length == 1
                         ? null
                         : theme.textTheme.bodySmall
                             ?.copyWith(color: theme.colorScheme.primary),
@@ -387,20 +657,8 @@ class _GlossaryScreenState extends State<GlossaryScreen> {
             ),
     );
   }
-
-  Future<void> _delete(GlossaryTerm t) async {
-    _g.terms.remove(t.zh);
-    await _m.saveGlossary();
-    if (mounted) setState(() {});
-  }
 }
 
-// --------------------------------------------------------------- term dialog
-
-/// Add or edit one term.
-///
-/// A widget rather than an inline builder so its controllers are disposed by
-/// the framework when the route unmounts, not while it is animating away.
 class _TermDialog extends StatefulWidget {
   const _TermDialog({required this.existing});
 
@@ -414,6 +672,7 @@ class _TermDialogState extends State<_TermDialog> {
   late final TextEditingController _zh;
   late final TextEditingController _en;
   late final TextEditingController _aliases;
+  late final TextEditingController _bad;
   late String _category;
 
   @override
@@ -424,6 +683,9 @@ class _TermDialogState extends State<_TermDialog> {
     _aliases = TextEditingController(
       text: (widget.existing?.aliases ?? <String>[]).join(', '),
     );
+    _bad = TextEditingController(
+      text: (widget.existing?.badForms ?? <String>[]).join(', '),
+    );
     final String initial = widget.existing?.category ?? 'name';
     _category = _categories.contains(initial) ? initial : 'other';
   }
@@ -433,22 +695,28 @@ class _TermDialogState extends State<_TermDialog> {
     _zh.dispose();
     _en.dispose();
     _aliases.dispose();
+    _bad.dispose();
     super.dispose();
   }
 
+  List<String> _split(String text) => text
+      .split(RegExp(r'[,，\n]'))
+      .map((String s) => s.trim())
+      .where((String s) => s.isNotEmpty)
+      .toList();
+
   void _submit() {
     final String zh = _zh.text.trim();
-    final List<String> aliases = _aliases.text
-        .split(RegExp(r'[,，\n]'))
-        .map((String s) => s.trim())
-        .where((String s) => s.isNotEmpty && s != zh)
-        .toList();
+    final String en = _en.text.trim();
+    final List<String> aliases = _split(_aliases.text).where((String s) => s != zh).toList();
+    final List<String> badForms = _split(_bad.text).where((String s) => s != en).toList();
     Navigator.of(context).pop(
       GlossaryTerm(
         zh: zh,
-        en: _en.text.trim(),
+        en: en,
         category: _category,
         aliases: aliases,
+        badForms: badForms,
       ),
     );
   }
@@ -491,6 +759,17 @@ class _TermDialogState extends State<_TermDialog> {
               ),
             ),
             const SizedBox(height: 12),
+            TextField(
+              controller: _bad,
+              decoration: const InputDecoration(
+                labelText: 'Wrong English forms',
+                helperText: 'Replaced with the English above in newly translated '
+                    'chunks that contain this term. Delete one to stop that.',
+                helperMaxLines: 3,
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
             DropdownButtonFormField<String>(
               value: _category,
               decoration: const InputDecoration(
@@ -518,8 +797,6 @@ class _TermDialogState extends State<_TermDialog> {
     );
   }
 }
-
-// -------------------------------------------------------------- merge picker
 
 class _MergeTargetScreen extends StatefulWidget {
   const _MergeTargetScreen({required this.glossary, required this.source});
@@ -611,8 +888,6 @@ class _MergeTargetScreenState extends State<_MergeTargetScreen> {
   }
 }
 
-// ------------------------------------------------------------- issues screen
-
 class _IssuesScreen extends StatefulWidget {
   const _IssuesScreen({
     required this.issues,
@@ -631,8 +906,6 @@ class _IssuesScreen extends StatefulWidget {
 class _IssuesScreenState extends State<_IssuesScreen> {
   final TranslationManager _m = TranslationManager.instance;
 
-  /// Chinese keys already dealt with in this session, so rows can be greyed
-  /// out without paying for another full scan.
   final Set<String> _handled = <String>{};
 
   List<GlossaryIssue> get _fixable => widget.issues
@@ -653,155 +926,140 @@ class _IssuesScreenState extends State<_IssuesScreen> {
     }
   }
 
-  // -------------------------------------------------------------- one fix
-
-  /// Rewrites [wrongForm] to the glossary spelling everywhere, and remembers
-  /// it so later chapters are corrected without another scan.
   Future<void> _normalize(GlossaryIssue issue, String wrongForm) async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     final GlossaryTerm? term = _m.glossary.terms[issue.zh];
     if (term == null) return;
-    if (_m.isRunning) {
-      snack(context, 'Pause the translation job first.');
-      return;
-    }
+    final String zh = issue.zh;
+    final bool ok = await confirm(
+      context,
+      title: 'Replace "$wrongForm"?',
+      message: 'In finished chunks whose Chinese text contains $zh and whose '
+          'translation does not already use "${term.en}", "$wrongForm" becomes '
+          '"${term.en}". Chapters translated later are corrected the same way. '
+          'You can undo this.',
+      okLabel: 'Replace',
+    );
+    if (!ok || !mounted) return;
 
-    if (!term.badForms.contains(wrongForm)) term.badForms.add(wrongForm);
-    await _m.saveGlossary();
-    if (!mounted) return;
-
-    int changed = 0;
-    try {
-      changed = await runWithProgress<int>(
-        context,
-        'Replacing "$wrongForm"',
-        (void Function(String) report) => GlossaryTools.renameInTranslations(
-          bookId: widget.meta.id,
-          meta: widget.meta,
-          state: _m.state,
-          oldEn: wrongForm,
-          newEn: term.en,
-          progress: report,
-        ),
-      );
-    } catch (e) {
-      if (mounted) snack(context, 'Could not rewrite: $e');
-      return;
-    }
-    if (!mounted) return;
-    setState(() => _handled.add(issue.zh));
-    snack(context, 'Replaced in $changed chunk${changed == 1 ? '' : 's'}. '
-        'Later chapters will be corrected automatically.');
+    final int? changed = await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Replace $wrongForm',
+      progressTitle: 'Replacing "$wrongForm"',
+      mutate: (Glossary g) {
+        final GlossaryTerm? t = g.terms[zh];
+        if (t != null && !t.badForms.contains(wrongForm)) t.badForms.add(wrongForm);
+      },
+      rewrites: (Glossary g) {
+        final GlossaryTerm? t = g.terms[zh];
+        if (t == null) return const <Rewrite>[];
+        return <Rewrite>[Rewrite(from: wrongForm, to: t.en, forms: t.forms, expect: t.en)];
+      },
+      doneMessage: (int n) => 'Replaced in ${_chunks(n)}.',
+      onUndone: () => _unhandle(<String>[zh]),
+    );
+    if (changed == null || !mounted) return;
+    setState(() => _handled.add(zh));
   }
 
-  /// Keeps the model's spelling instead, and brings the rest of the book to it.
   Future<void> _adopt(GlossaryIssue issue, String variant) async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     final GlossaryTerm? term = _m.glossary.terms[issue.zh];
     if (term == null) return;
-    if (_m.isRunning) {
-      snack(context, 'Pause the translation job first.');
-      return;
-    }
-
+    final String zh = issue.zh;
     final String oldEn = term.en;
-    term.en = variant;
-    term.badForms.remove(variant);
-    if (!term.badForms.contains(oldEn)) term.badForms.add(oldEn);
-    await _m.saveGlossary();
-    if (!mounted) return;
+    final bool ok = await confirm(
+      context,
+      title: 'Use "$variant" instead?',
+      message: '$zh becomes "$variant" in the glossary. "$oldEn" becomes '
+          '"$variant" in finished chunks whose Chinese text contains $zh, and '
+          '"$oldEn" is recorded as a wrong form. You can undo this.',
+      okLabel: 'Use "$variant"',
+    );
+    if (!ok || !mounted) return;
 
-    int changed = 0;
-    try {
-      changed = await runWithProgress<int>(
-        context,
-        'Switching to "$variant"',
-        (void Function(String) report) => GlossaryTools.renameInTranslations(
-          bookId: widget.meta.id,
-          meta: widget.meta,
-          state: _m.state,
-          oldEn: oldEn,
-          newEn: variant,
-          progress: report,
-        ),
-      );
-    } catch (e) {
-      if (mounted) snack(context, 'Could not rewrite: $e');
-      return;
-    }
-    if (!mounted) return;
-    setState(() => _handled.add(issue.zh));
-    snack(context, '${issue.zh} is now "$variant". '
-        'Updated $changed chunk${changed == 1 ? '' : 's'}.');
+    final int? changed = await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Use $variant for $zh',
+      progressTitle: 'Switching to "$variant"',
+      mutate: (Glossary g) {
+        final GlossaryTerm? t = g.terms[zh];
+        if (t == null) return;
+        t.en = variant;
+        t.badForms.remove(variant);
+        if (!t.badForms.contains(oldEn)) t.badForms.add(oldEn);
+      },
+      rewrites: (Glossary g) {
+        final GlossaryTerm? t = g.terms[zh];
+        if (t == null) return const <Rewrite>[];
+        return <Rewrite>[Rewrite(from: oldEn, to: variant, forms: t.forms)];
+      },
+      doneMessage: (int n) => '$zh is now "$variant". Updated ${_chunks(n)}.',
+      onUndone: () => _unhandle(<String>[zh]),
+    );
+    if (changed == null || !mounted) return;
+    setState(() => _handled.add(zh));
   }
-
-  // ------------------------------------------------------------- bulk fix
 
   Future<void> _fixAll() async {
+    if (!_glossaryReady(context, widget.meta.id)) return;
     final List<GlossaryIssue> batch = _fixable;
     if (batch.isEmpty) return;
-    if (_m.isRunning) {
-      snack(context, 'Pause the translation job first.');
-      return;
-    }
 
     final bool ok = await confirm(
       context,
       title: 'Fix ${batch.length} terms?',
-      message: 'Each confident replacement is rewritten to the glossary '
-          'spelling across every finished chunk, and remembered so later '
-          'chapters stay correct. Whole words only.',
+      message: 'For each term, the likely wrong spelling becomes the glossary '
+          'spelling, only in finished chunks whose Chinese text contains that '
+          'term and whose translation does not already use the right spelling. '
+          'Whole words only. You can undo all of it in one step.',
       okLabel: 'Fix all',
     );
     if (!ok || !mounted) return;
 
-    // Record every wrong spelling first so one save covers the batch.
-    for (final GlossaryIssue issue in batch) {
-      final TermVariant? v = issue.best;
-      final GlossaryTerm? term = _m.glossary.terms[issue.zh];
-      if (v == null || term == null) continue;
-      if (!term.badForms.contains(v.text)) term.badForms.add(v.text);
-    }
-    await _m.saveGlossary();
-    if (!mounted) return;
+    final List<(String, String)> pairs = <(String, String)>[
+      for (final GlossaryIssue issue in batch)
+        if (issue.best != null) (issue.zh, issue.best!.text),
+    ];
 
-    int totalChunks = 0;
-    int done = 0;
-    try {
-      totalChunks = await runWithProgress<int>(
-        context,
-        'Fixing ${batch.length} terms',
-        (void Function(String) report) async {
-          int sum = 0;
-          for (final GlossaryIssue issue in batch) {
-            final TermVariant? v = issue.best;
-            final GlossaryTerm? term = _m.glossary.terms[issue.zh];
-            if (v == null || term == null) continue;
-            done++;
-            report('$done of ${batch.length}: ${v.text} → ${term.en}');
-            sum += await GlossaryTools.renameInTranslations(
-              bookId: widget.meta.id,
-              meta: widget.meta,
-              state: _m.state,
-              oldEn: v.text,
-              newEn: term.en,
-            );
-          }
-          return sum;
-        },
-      );
-    } catch (e) {
-      if (mounted) snack(context, 'Stopped early: $e');
-      return;
-    }
-    if (!mounted) return;
+    final int? changed = await _applyChange(
+      context: context,
+      meta: widget.meta,
+      label: 'Fix ${pairs.length} terms',
+      progressTitle: 'Fixing ${pairs.length} terms',
+      mutate: (Glossary g) {
+        for (final (String zh, String wrong) in pairs) {
+          final GlossaryTerm? t = g.terms[zh];
+          if (t != null && !t.badForms.contains(wrong)) t.badForms.add(wrong);
+        }
+      },
+      rewrites: (Glossary g) => <Rewrite>[
+        for (final (String zh, String wrong) in pairs)
+          if (g.terms[zh] != null)
+            Rewrite(
+              from: wrong,
+              to: g.terms[zh]!.en,
+              forms: g.terms[zh]!.forms,
+              expect: g.terms[zh]!.en,
+            ),
+      ],
+      doneMessage: (int n) => 'Fixed ${pairs.length} terms across ${_chunks(n)}.',
+      onUndone: () => _unhandle(<String>[for (final (String zh, String _) in pairs) zh]),
+    );
+    if (changed == null || !mounted) return;
     setState(() {
-      for (final GlossaryIssue issue in batch) {
-        _handled.add(issue.zh);
+      for (final (String zh, String _) in pairs) {
+        _handled.add(zh);
       }
     });
-    snack(context, 'Fixed ${batch.length} terms across $totalChunks chunks.');
   }
 
-  // --------------------------------------------------------------- detail
+  void _unhandle(List<String> keys) {
+    if (!mounted) return;
+    setState(() => _handled.removeAll(keys));
+  }
 
   Future<void> _open(GlossaryIssue issue) async {
     if (issue.kind != 'missing') return;
@@ -900,8 +1158,6 @@ class _IssuesScreenState extends State<_IssuesScreen> {
       },
     );
   }
-
-  // ---------------------------------------------------------------- build
 
   @override
   Widget build(BuildContext context) {

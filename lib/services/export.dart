@@ -6,9 +6,6 @@ import 'tr_manager.dart';
 class ExportService {
   ExportService._();
 
-  /// Reads the saved job state for a book. Uses the live state when the
-  /// manager already has this book loaded, otherwise reads it from disk, so
-  /// exporting works from anywhere in the app.
   static Future<JobState?> _stateFor(BookMeta meta) async {
     final TranslationManager manager = TranslationManager.instance;
     if (manager.bookId == meta.id) return manager.state;
@@ -19,8 +16,7 @@ class ExportService {
 
   static Future<String> _buildBody(BookMeta meta, JobState state) async {
     final StringBuffer out = StringBuffer();
-    // Every chapter that has finished chunks is exported, in reading order,
-    // whatever the current selection is.
+
     for (int chapter = 0; chapter < meta.chapterCount; chapter++) {
       final ChapterPlan? plan = state.chapters[chapter];
       if (plan == null) continue;
@@ -35,8 +31,6 @@ class ExportService {
     return out.toString().trimRight();
   }
 
-  /// Writes the current translation to Download/NVT and returns the path shown
-  /// to the user. Throws when nothing has been translated yet.
   static Future<String> exportTranslation(BookMeta meta, {required bool partial}) async {
     final JobState? state = await _stateFor(meta);
     if (state == null) {
@@ -47,7 +41,6 @@ class ExportService {
       throw Exception('Nothing has been translated yet.');
     }
 
-    // Progress is measured against the chapters the user chose to translate.
     final List<int> scope = state.targets(meta.chapterCount);
     int total = 0;
     for (final int c in scope) {

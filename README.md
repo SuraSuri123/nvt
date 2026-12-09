@@ -154,15 +154,14 @@ Pick a provider in **Settings**:
   OpenRouter, vLLM.
   URL examples: `https://api.openai.com/v1`, `http://192.168.1.20:1234/v1`.
   A full `.../chat/completions` URL is accepted too.
-- **DeepSeek** — use the OpenAI compatible provider with URL
-  `https://api.deepseek.com` and model `deepseek-chat`. Avoid `deepseek-reasoner`
-  for translation: it spends the token limit thinking first, which can leave an
-  empty reply, and it is slower and dearer for no gain here. If an empty reply
-  does happen, the error now says why: a content-filter block, a reasoning model
-  that ran out of tokens, or a server fault. A filter-blocked passage is retried
-  in ever smaller pieces to isolate the offending sentence; if it still cannot
-  be translated it is kept in Chinese under a marker and flagged, so the job
-  keeps going.
+- **DeepSeek** — OpenAI compatible provider, URL `https://api.deepseek.com`,
+  model `deepseek-flash` (or `deepseek-v4-pro`). Older names such as
+  `deepseek-chat` are retired and routed to Flash. Flash thinks before it
+  answers: NVT notices this from the first reply and stops capping the reply
+  limit, so keep **Max Tokens** at 8000 or more. Thinking is billed as output,
+  so Tokens out runs higher than with a non-reasoning model. A filter-blocked
+  passage is retried in ever smaller pieces; if it still cannot be translated
+  it is kept in Chinese under a marker and flagged, so the job keeps going.
 - **Anthropic compatible** — URL `https://api.anthropic.com`.
 - **Google Translate API** — URL `https://translation.googleapis.com`, key only.
   Fast and cheap, but it cannot use the glossary or previous context, so names

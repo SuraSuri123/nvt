@@ -4,7 +4,6 @@ import 'dart:io';
 import '../core/textproc.dart';
 import '../models.dart';
 
-/// Result of one chunk translation.
 class TrOut {
   TrOut({
     required this.text,
@@ -20,16 +19,11 @@ class TrOut {
   final int tokensIn;
   final int tokensOut;
 
-  /// True when the server stopped because it hit the token limit, so the
-  /// reply is cut off mid-sentence or is a runaway.
   final bool truncated;
 
-  /// True when the provider refused the passage, for example DeepSeek's content
-  /// filter. The text is empty in that case.
   final bool blocked;
 }
 
-/// A translation failure. Fatal errors stop the job and need user action.
 class TrError implements Exception {
   TrError(this.message, {this.fatal = false});
 
@@ -63,8 +57,6 @@ String buildSystemPrompt(List<GlossaryTerm> terms) {
       if (t.aliases.isEmpty) {
         b.writeln('${t.zh} = ${t.en}$category$avoid');
       } else {
-        // Titles, nicknames and short forms all resolve to the same English
-        // name so a character never picks up a second identity.
         b.writeln('${t.zh} = ${t.en}$category'
             '  [also written ${t.aliases.join(', ')} - all translate to ${t.en}]'
             '$avoid');
@@ -96,7 +88,6 @@ String buildUserPrompt(String chunk, String previousTail) {
   return b.toString();
 }
 
-/// Splits a model reply into the translation and any new glossary terms.
 (String, List<GlossaryTerm>) parseReply(String reply) {
   final RegExp re = RegExp(r'#{2,4}\s*GLOSSARY\s*#{2,4}', caseSensitive: false);
   final Match? m = re.firstMatch(reply);
@@ -126,17 +117,11 @@ String buildUserPrompt(String chunk, String previousTail) {
   return (text, terms);
 }
 
-// ------------------------------------------------------------ prompt style
-
 final RegExp _mtModelName = RegExp(
   r'(^|[/\-_ :.])(hy-?mt|hunyuan-?mt|nllb|opus-?mt|madlad|m2m)',
   caseSensitive: false,
 );
 
-/// Small translation-only models (Hunyuan-MT, NLLB and similar) were trained
-/// on one fixed instruction and have no system prompt. A long chat-style
-/// prompt with extra protocol is the usual cause of runaway output, so those
-/// models get the plain prompt automatically.
 bool usePlainPrompt(ProviderSettings s) {
   if (s.promptMode == 'plain') return true;
   if (s.promptMode == 'full') return false;
@@ -148,19 +133,14 @@ final RegExp _reasoningModelName = RegExp(
   caseSensitive: false,
 );
 
-/// What to ask for: 'off', 'low' or 'default' (send nothing).
 String thinkingMode(ProviderSettings s) {
   if (s.thinking != 'auto') return s.thinking;
-  // DeepSeek models think by default, which for translation mostly burns
-  // output tokens without improving the result.
+
   return s.model.toLowerCase().contains('deepseek') ? 'off' : 'default';
 }
 
-/// Reasoning models spend part of the token limit thinking before they write.
 bool looksLikeReasoning(String model) => _reasoningModelName.hasMatch(model);
 
-/// The instruction Hunyuan-MT was trained on, including its terminology form.
-/// The glossary is passed as reference pairs; no new terms are requested.
 String buildPlainPrompt(String chunk, List<GlossaryTerm> terms) {
   final StringBuffer b = StringBuffer();
   if (terms.isNotEmpty) {
@@ -184,31 +164,20 @@ String buildPlainPrompt(String chunk, List<GlossaryTerm> terms) {
   return b.toString();
 }
 
-/// Upper bound on reply tokens for one chunk.
-///
-/// Chinese to English needs roughly one to one and a half tokens per source
-/// character. Allowing double that plus headroom still stops a runaway reply
-/// after a short while, instead of letting it burn the whole limit on every
-/// chunk.
 int cappedMaxTokens(
   int pieceChars,
   int configured, {
   required bool plain,
   bool reasoning = false,
 }) {
-  // A limit sized to the visible reply would cut a reasoning model off while it
-  // is still thinking, leaving no text at all, so leave the limit to the user.
   if (reasoning) return configured > 0 ? configured : 16000;
   final int cap = pieceChars * 2 + (plain ? 256 : 700);
   if (configured <= 0) return cap;
   return configured < cap ? configured : cap;
 }
 
-// ----------------------------------------------------------- output checks
-
 final RegExp _cjk = RegExp(r'[一-鿿]');
 
-/// Returns why a reply looks wrong, or null when it looks like a translation.
 String? checkOutput(String piece, String reply) {
   final String text = reply.trim();
   if (text.isEmpty) return 'came back empty';
@@ -222,8 +191,6 @@ String? checkOutput(String piece, String reply) {
   return null;
 }
 
-/// A stuck model repeats the same phrases. Real prose almost never repeats a
-/// five word run three times, so a large share of such positions is a loop.
 bool _isLooping(String text) {
   final List<String> words = text.split(RegExp(r'\s+'));
   if (words.length < 60) return false;
@@ -242,8 +209,6 @@ bool _isLooping(String text) {
   return repeated >= keys.length * 0.15;
 }
 
-/// Drops sentences that merely repeat one of the last few. Used only as a
-/// last resort on text that is being kept anyway.
 String collapseRepeats(String text) {
   final RegExp sentence = RegExp(r'[^.!?\n]+[.!?"”’)]*\s*|\n+');
   final List<String> kept = <String>[];
@@ -266,13 +231,6 @@ String collapseRepeats(String text) {
   return kept.join().trim();
 }
 
-// ------------------------------------------------------------------- http
-
-/// One client for the whole app.
-///
-/// A translation job fires hundreds of requests at the same host, so reusing
-/// the client keeps the TCP and TLS session alive between chunks instead of
-/// paying for a fresh handshake every time.
 HttpClient? _sharedClient;
 
 HttpClient _client() {
@@ -285,7 +243,49 @@ HttpClient _client() {
   return existing;
 }
 
+const Set<String> _secretHeaders = <String>{'authorization', 'x-api-key', 'x-goog-api-key'};
+
+List<String> _secretsIn(Map<String, String> headers) {
+  final List<String> out = <String>[];
+  headers.forEach((String name, String value) {
+    if (!_secretHeaders.contains(name.toLowerCase())) return;
+    for (final String part in <String>[value, ...value.split(' ')]) {
+      if (part.length >= 8) out.add(part);
+    }
+  });
+  out.sort((String a, String b) => b.length.compareTo(a.length));
+  return out;
+}
+
+String _scrubSecrets(String message, List<String> secrets) {
+  String out = message;
+  for (final String secret in secrets) {
+    out = out.replaceAll(secret, '***');
+  }
+  return out;
+}
+
 Future<Map<String, dynamic>> _httpJson({
+  required String method,
+  required String url,
+  required Map<String, String> headers,
+  Map<String, dynamic>? body,
+  required int timeoutSeconds,
+}) async {
+  try {
+    return await _httpJsonRaw(
+      method: method,
+      url: url,
+      headers: headers,
+      body: body,
+      timeoutSeconds: timeoutSeconds,
+    );
+  } on TrError catch (e) {
+    throw TrError(_scrubSecrets(e.message, _secretsIn(headers)), fatal: e.fatal);
+  }
+}
+
+Future<Map<String, dynamic>> _httpJsonRaw({
   required String method,
   required String url,
   required Map<String, String> headers,
@@ -314,7 +314,7 @@ Future<Map<String, dynamic>> _httpJson({
     final int code = response.statusCode;
 
     if (code < 200 || code >= 300) {
-      final String detail = _errorDetail(text);
+      final String detail = _errorDetail(_scrubSecrets(text, _secretsIn(headers)));
       final bool fatal = code == 400 || code == 401 || code == 403 || code == 404 || code == 422;
       throw TrError('HTTP $code: $detail', fatal: fatal);
     }
@@ -349,13 +349,10 @@ String _errorDetail(String body) {
       if (decoded['message'] is String) return decoded['message'] as String;
     }
   } catch (_) {
-    // Fall through to the raw text.
   }
   final String flat = body.replaceAll(RegExp(r'\s+'), ' ').trim();
   return flat.length > 180 ? '${flat.substring(0, 180)}…' : flat;
 }
-
-// -------------------------------------------------------------- providers
 
 abstract class Translator {
   Translator(this.settings);
@@ -370,7 +367,6 @@ abstract class Translator {
     required List<GlossaryTerm> glossary,
   });
 
-  /// Returns null when the connection works, otherwise a message.
   Future<String?> test();
 
   static Translator create(TrProviderKind kind, ProviderSettings settings) {
@@ -388,17 +384,10 @@ abstract class Translator {
 class OpenAiTranslator extends Translator {
   OpenAiTranslator(super.settings);
 
-  /// Set once a server refuses the extra sampling fields, so later chunks do
-  /// not pay for a failed request first.
   bool _extrasRejected = false;
 
-  /// Set once a reply carries reasoning text. Some models think by default
-  /// even though their name gives no hint (DeepSeek's deepseek-flash, for
-  /// one), and a reply limit sized for the visible text would cut them off
-  /// while still thinking. Learned from the first reply, not guessed.
   bool _seenReasoning = false;
 
-  /// Set once the server refuses the thinking fields, so they stop being sent.
   bool _thinkingRejected = false;
 
   @override
@@ -448,8 +437,6 @@ class OpenAiTranslator extends Translator {
     final bool reasoning = _seenReasoning ||
         (thinking != 'off' && looksLikeReasoning(settings.model));
 
-    // Plain mode sends one user message and nothing else: these models have
-    // no system prompt and ignore the previous-translation context.
     final List<Map<String, String>> messages = plain
         ? <Map<String, String>>[
             <String, String>{'role': 'user', 'content': buildPlainPrompt(chunk, glossary)},
@@ -461,8 +448,7 @@ class OpenAiTranslator extends Translator {
 
     final Map<String, dynamic> body = <String, dynamic>{
       'model': settings.model.trim(),
-      // Hunyuan-MT's published sampling. A low temperature on a small model
-      // makes it far more likely to fall into a repetition loop.
+
       'temperature': plain ? 0.7 : settings.temperature,
       'max_tokens': cappedMaxTokens(
         chunk.length,
@@ -490,9 +476,6 @@ class OpenAiTranslator extends Translator {
     try {
       json = await _post(body);
     } on TrError catch (e) {
-      // Servers may reject fields they do not know: the extra sampling fields
-      // for small models, or DeepSeek's thinking switch on other providers.
-      // Drop them once, remember that, and retry.
       final bool sentSampling = body.containsKey('top_k');
       final bool sentThinking =
           body.containsKey('thinking') || body.containsKey('reasoning_effort');
@@ -539,8 +522,6 @@ class OpenAiTranslator extends Translator {
     }
 
     if (content.trim().isEmpty) {
-      // Providers have different reasons for an empty reply and each needs a
-      // different response, so work out which one this was.
       if (finish == 'content_filter') {
         return TrOut(
           text: '',
@@ -551,9 +532,6 @@ class OpenAiTranslator extends Translator {
         );
       }
       if (finish == 'length') {
-        // A capped request that ran out while thinking: now that the model is
-        // known to reason, retry once with the full Max Tokens. The retry
-        // cannot loop, because the reasoning flag is set for it.
         if (hadReasoning && !reasoning) {
           return translate(
             chunk: chunk,
@@ -601,7 +579,6 @@ class OpenAiTranslator extends Translator {
       );
       return null;
     } catch (_) {
-      // Some servers do not expose /models; try a very small completion.
       try {
         await _post(<String, dynamic>{
           'model': settings.model.trim(),
@@ -742,14 +719,17 @@ class GoogleTranslator extends Translator {
       base = base.substring(0, base.length - 1);
     }
     if (base.isEmpty) base = 'https://translation.googleapis.com';
-    return '$base/language/translate/v2?key=${Uri.encodeQueryComponent(settings.apiKey.trim())}';
+    return '$base/language/translate/v2';
   }
 
   Future<String> _call(String text) async {
     final Map<String, dynamic> json = await _httpJson(
       method: 'POST',
       url: _url,
-      headers: <String, String>{'Accept': 'application/json'},
+      headers: <String, String>{
+        'Accept': 'application/json',
+        'X-Goog-Api-Key': settings.apiKey.trim(),
+      },
       body: <String, dynamic>{
         'q': text,
         'source': 'zh-CN',

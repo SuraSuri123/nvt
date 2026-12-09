@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -10,8 +11,6 @@ import 'library.dart';
 import 'settings.dart';
 import 'translate.dart';
 
-/// Runs one translation job at a time and keeps every finished chunk on disk,
-/// so a crash or a network failure never costs more than the current chunk.
 class TranslationManager extends ChangeNotifier {
   TranslationManager._();
 
@@ -37,8 +36,6 @@ class TranslationManager extends ChangeNotifier {
   int _lastNotify = 0;
   bool _notifyQueued = false;
 
-  /// Coalesces progress notifications to about four a second. Anything the
-  /// user must see right away calls [notifyListeners] directly instead.
   void _notifyThrottled() {
     final int now = DateTime.now().millisecondsSinceEpoch;
     if (now - _lastNotify >= 250) {
@@ -59,8 +56,6 @@ class TranslationManager extends ChangeNotifier {
   bool get isRunning => state.status == TrStatus.running;
   bool get busy => _loopActive;
 
-  // The scope rarely changes but the UI reads it on every frame, so it is
-  // computed once and reused until something invalidates it.
   List<int>? _targetsCache;
   int _totalCharsCache = -1;
 
@@ -69,13 +64,11 @@ class TranslationManager extends ChangeNotifier {
     _totalCharsCache = -1;
   }
 
-  /// Chapters this job covers, in order. Empty selection means the whole book.
   List<int> get targets =>
       _targetsCache ??= state.targets(book?.chapterCount ?? 0);
 
   bool get wholeBook => state.selection.isEmpty;
 
-  /// Characters in the selected chapters only.
   int get totalChars {
     if (_totalCharsCache >= 0) return _totalCharsCache;
     final BookMeta? meta = book;
@@ -88,9 +81,6 @@ class TranslationManager extends ChangeNotifier {
     return _totalCharsCache = n;
   }
 
-  /// Characters already translated inside the selected chapters.
-  /// [state.charsDone] is kept in step by the job loop, so the whole-book case
-  /// needs no walk over the chapter plans.
   int get charsDone =>
       wholeBook ? state.doneCharsAll : state.doneCharsIn(targets);
 
@@ -106,7 +96,6 @@ class TranslationManager extends ChangeNotifier {
     return (left * _msPerChar).round();
   }
 
-  /// Replaces the chapter selection. Chunks already translated are kept.
   Future<void> setSelection(Set<int> selection) async {
     if (_loopActive) return;
     final int count = book?.chapterCount ?? 0;
@@ -126,70 +115,174 @@ class TranslationManager extends ChangeNotifier {
   bool isSelected(int chapter) =>
       state.selection.isEmpty || state.selection.contains(chapter);
 
-  // ------------------------------------------------------------------ loading
+  Future<void> settle() async {
+    for (int i = 0; i < 100; i++) {
+      if (!_loopActive || state.status == TrStatus.running) return;
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    }
+  }
+
+  Future<void> _flushWrites() async {
+    while (true) {
+      final Future<void>? s = _stateWrite;
+      final Future<void>? g = _glossaryWrite;
+      if (s == null && g == null) return;
+      try {
+        if (s != null) await s;
+        if (g != null) await g;
+      } catch (_) {}
+    }
+  }
 
   Future<void> load(BookMeta meta) async {
     if (bookId == meta.id && book != null) return;
     if (_loopActive) return;
-    bookId = meta.id;
-    book = meta;
-    await ensureDir(AppDirs.trDir(meta.id));
+    _loopActive = true;
+    try {
+      await ensureDir(AppDirs.trDir(meta.id));
+      final Map<String, dynamic>? rawState = await jsonRead(AppDirs.trStateFile(meta.id));
+      final Map<String, dynamic>? rawGlossary = await jsonRead(AppDirs.glossaryFile(meta.id));
+      final JobState nextState = rawState == null
+          ? JobState.empty(SettingsService.i.s.chunkChars)
+          : JobState.fromJson(rawState, SettingsService.i.s.chunkChars);
+      final Glossary nextGlossary =
+          rawGlossary == null ? Glossary.empty() : Glossary.fromJson(rawGlossary);
+      await _flushWrites();
 
-    final Map<String, dynamic>? rawState = await jsonRead(AppDirs.trStateFile(meta.id));
-    state = rawState == null
-        ? JobState.empty(SettingsService.i.s.chunkChars)
-        : JobState.fromJson(rawState, SettingsService.i.s.chunkChars);
-
-    _invalidateScope();
-
-    final Map<String, dynamic>? rawGlossary = await jsonRead(AppDirs.glossaryFile(meta.id));
-    glossary = rawGlossary == null ? Glossary.empty() : Glossary.fromJson(rawGlossary);
-
-    currentChapter = 0;
-    currentChunk = 0;
-    currentInfo = '';
+      bookId = meta.id;
+      book = meta;
+      state = nextState;
+      glossary = nextGlossary;
+      _stateDirty = false;
+      _glossaryDirty = false;
+      _invalidateScope();
+      currentChapter = 0;
+      currentChunk = 0;
+      currentInfo = '';
+      _msPerChar = 0;
+    } finally {
+      _loopActive = false;
+    }
     notifyListeners();
   }
 
-  bool _saveDue = false;
+  Future<void>? _stateWrite;
+  bool _stateDirty = false;
 
-  /// Marks the state dirty and writes it shortly after. Several lanes finish
-  /// chunks at nearly the same moment, and each write is a full rewrite of
-  /// state.json, so they are coalesced instead of queued up.
-  void _requestSave() {
-    if (_saveDue) return;
-    _saveDue = true;
-    Future<void>.delayed(const Duration(milliseconds: 600), () async {
-      _saveDue = false;
-      await _saveState();
-    });
-  }
-
-  Future<void> _saveState() async {
-    if (bookId.isEmpty) return;
+  Future<void> _saveState() {
+    if (bookId.isEmpty) return Future<void>.value();
     LibraryService.i.invalidateTranslatedFraction(bookId);
-    await jsonWrite(AppDirs.trStateFile(bookId), state.toJson());
+    _stateDirty = true;
+    final Future<void>? running = _stateWrite;
+    if (running != null) return running;
+    final Completer<void> done = Completer<void>();
+    _stateWrite = done.future;
+    _drainState(bookId, done);
+    return done.future;
   }
 
-  bool _glossaryDue = false;
-
-  Future<void> saveGlossary() async {
-    if (bookId.isEmpty) return;
-    await jsonWrite(AppDirs.glossaryFile(bookId), glossary.toJson());
+  Future<void> _drainState(String id, Completer<void> done) async {
+    try {
+      while (_stateDirty && bookId == id) {
+        _stateDirty = false;
+        await jsonWrite(AppDirs.trStateFile(id), state.toJson());
+      }
+      _stateWrite = null;
+      done.complete();
+    } catch (e, s) {
+      _stateWrite = null;
+      done.completeError(e, s);
+    }
   }
 
-  /// Glossary save for the translation lanes: several of them can learn new
-  /// terms within the same second, and the file is rewritten whole each time.
-  void _requestGlossarySave() {
-    if (_glossaryDue) return;
-    _glossaryDue = true;
-    Future<void>.delayed(const Duration(milliseconds: 800), () async {
-      _glossaryDue = false;
-      await saveGlossary();
+  Future<void>? _glossaryWrite;
+  bool _glossaryDirty = false;
+
+  Future<void> saveGlossary() {
+    if (bookId.isEmpty) return Future<void>.value();
+    _glossaryDirty = true;
+    final Future<void>? running = _glossaryWrite;
+    if (running != null) return running;
+    final Completer<void> done = Completer<void>();
+    _glossaryWrite = done.future;
+    _drainGlossary(bookId, done);
+    return done.future;
+  }
+
+  Future<void> _drainGlossary(String id, Completer<void> done) async {
+    try {
+      while (_glossaryDirty && bookId == id) {
+        _glossaryDirty = false;
+        await jsonWrite(AppDirs.glossaryFile(id), glossary.toJson());
+      }
+      _glossaryWrite = null;
+      done.complete();
+    } catch (e, s) {
+      _glossaryWrite = null;
+      done.completeError(e, s);
+    }
+  }
+
+  void _saveInBackground() {
+    _saveState().catchError((Object _) {});
+  }
+
+  void _saveGlossaryInBackground() {
+    saveGlossary().catchError((Object _) {});
+  }
+
+  Future<T?> exclusive<T>(Future<T> Function() task) async {
+    if (_loopActive || bookId.isEmpty) return null;
+    _loopActive = true;
+    notifyListeners();
+    try {
+      await _flushWrites();
+      return await task();
+    } finally {
+      _loopActive = false;
+      notifyListeners();
+    }
+  }
+
+  Future<int?> undoLastRewrite() {
+    return exclusive<int>(() async {
+      final String id = bookId;
+      if (!await GlossaryTools.hasUndo(id)) return -1;
+      final Glossary? snapshot = await GlossaryTools.readUndoGlossary(id);
+      if (snapshot == null) {
+        throw StateError('The undo backup is missing or damaged, so nothing was changed.');
+      }
+      final int restored = await GlossaryTools.undo(id);
+      glossary = snapshot;
+      _glossaryDirty = false;
+      LibraryService.i.invalidateTranslatedFraction(id);
+      return restored;
     });
   }
 
-  // ------------------------------------------------------------------ control
+  Future<bool> forget(String id) async {
+    if (bookId != id) return true;
+    if (_loopActive) return false;
+    _loopActive = true;
+    try {
+      await _flushWrites();
+      bookId = '';
+      book = null;
+      state = JobState.empty(SettingsService.i.s.chunkChars);
+      glossary = Glossary.empty();
+      _stateDirty = false;
+      _glossaryDirty = false;
+      _invalidateScope();
+      currentInfo = '';
+      currentChapter = 0;
+      currentChunk = 0;
+      _msPerChar = 0;
+    } finally {
+      _loopActive = false;
+    }
+    notifyListeners();
+    return true;
+  }
 
   Future<void> start() async {
     if (_loopActive) return;
@@ -197,11 +290,22 @@ class TranslationManager extends ChangeNotifier {
     if (meta == null) return;
     if (meta.chapterCount == 0) return;
 
+    _loopActive = true;
     _pauseRequested = false;
     _stopRequested = false;
     state.lastError = '';
     state.status = TrStatus.running;
     notifyListeners();
+
+    await GlossaryTools.clearUndo(meta.id);
+    if (await GlossaryTools.hasUndo(meta.id)) {
+      _loopActive = false;
+      state.status = TrStatus.error;
+      state.lastError = 'Could not clear the old undo backup, so translation did not '
+          'start. Restart the app and try again.';
+      notifyListeners();
+      return;
+    }
     unawaited(_run());
   }
 
@@ -223,31 +327,58 @@ class TranslationManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Deletes every translated chunk and starts over. The glossary and the
-  /// chapter selection are kept.
-  Future<void> reset({bool keepGlossary = true}) async {
-    if (_loopActive) return;
-    if (bookId.isEmpty) return;
-    final Set<int> keepSelection = state.selection;
-    await deleteDirIfExists(AppDirs.trDir(bookId));
-    await ensureDir(AppDirs.trDir(bookId));
-    state = JobState.empty(SettingsService.i.s.chunkChars);
-    state.selection = keepSelection;
-    _invalidateScope();
-    if (keepGlossary) {
-      await saveGlossary();
-    } else {
-      glossary = Glossary.empty();
-    }
-    await _saveState();
-    currentInfo = '';
-    currentChapter = 0;
-    currentChunk = 0;
-    _msPerChar = 0;
+  Future<bool> reset({bool keepGlossary = true}) async {
+    if (_loopActive) return false;
+    if (bookId.isEmpty) return false;
+    _loopActive = true;
     notifyListeners();
+    try {
+      await _resetFiles(keepGlossary);
+      currentInfo = '';
+      currentChapter = 0;
+      currentChunk = 0;
+      _msPerChar = 0;
+    } finally {
+      _loopActive = false;
+      notifyListeners();
+    }
+    return true;
   }
 
-  // --------------------------------------------------------------------- loop
+  Future<void> _resetFiles(bool keepGlossary) async {
+    final String id = bookId;
+    await _flushWrites();
+    final JobState fresh = JobState.empty(SettingsService.i.s.chunkChars);
+    fresh.selection = state.selection;
+    await ensureDir(AppDirs.trDir(id));
+    await jsonWrite(AppDirs.trStateFile(id), fresh.toJson());
+    state = fresh;
+    _stateDirty = false;
+    _invalidateScope();
+    LibraryService.i.invalidateTranslatedFraction(id);
+
+    if (!keepGlossary) {
+      final Glossary empty = Glossary.empty();
+      await jsonWrite(AppDirs.glossaryFile(id), empty.toJson());
+      glossary = empty;
+      _glossaryDirty = false;
+    }
+
+    await GlossaryTools.clearUndo(id);
+    final Directory dir = Directory(AppDirs.trDir(id));
+    if (await dir.exists()) {
+      await for (final FileSystemEntity entry in dir.list()) {
+        if (entry is! File) continue;
+        final String name = entry.path.split('/').last;
+        final bool chunk = name.startsWith('t_') && name.endsWith('.txt');
+        if (!chunk && !name.endsWith('.tmp')) continue;
+        try {
+          await entry.delete();
+        } catch (_) {}
+      }
+    }
+    LibraryService.i.invalidateTranslatedFraction(id);
+  }
 
   Future<void> _run() async {
     _loopActive = true;
@@ -260,16 +391,10 @@ class TranslationManager extends ChangeNotifier {
     if (lanes > queue.length) lanes = queue.length;
     if (lanes < 1) lanes = 1;
 
-    // Each lane owns one chapter at a time and walks its chunks in order, so
-    // the running context inside a chapter is never broken. Lanes take the
-    // next chapter from this shared cursor as they finish.
     int cursor = 0;
     bool failed = false;
-    _saveDue = false;
 
     Future<void> worker(int lane) async {
-      // One translator per lane: the OpenAI client caches whether the server
-      // rejected the extra sampling fields, and that is per connection.
       final Translator translator = Translator.create(app.provider, app.active);
 
       while (true) {
@@ -318,7 +443,6 @@ class TranslationManager extends ChangeNotifier {
             queue: queue,
           );
           if (!ok) {
-            // A fatal error, or the user asked to stop while retrying.
             failed = true;
             return;
           }
@@ -327,7 +451,7 @@ class TranslationManager extends ChangeNotifier {
           plan.invalidate();
           state.invalidateProgress();
           state.charsDone = state.doneCharsAll;
-          _requestSave();
+          _saveInBackground();
           _notifyThrottled();
         }
       }
@@ -339,7 +463,6 @@ class TranslationManager extends ChangeNotifier {
       );
 
       if (failed) {
-        // _translateChunk already recorded the status and the message.
       } else if (_stopRequested) {
         state.status = TrStatus.idle;
         currentInfo = 'Stopped. Progress is saved.';
@@ -356,12 +479,21 @@ class TranslationManager extends ChangeNotifier {
       state.lastError = e.toString();
       currentInfo = '';
     } finally {
-      _loopActive = false;
       _pauseRequested = false;
       _stopRequested = false;
-      // A coalesced save may still be pending, so flush both here.
-      await _saveState();
-      await saveGlossary();
+      try {
+        await _saveState();
+      } catch (e) {
+        state.status = TrStatus.error;
+        state.lastError = 'Could not save progress: $e';
+      }
+      try {
+        await saveGlossary();
+      } catch (e) {
+        state.status = TrStatus.error;
+        state.lastError = 'Could not save the glossary: $e';
+      }
+      _loopActive = false;
       notifyListeners();
     }
   }
@@ -392,8 +524,6 @@ class TranslationManager extends ChangeNotifier {
     return plan;
   }
 
-  /// Translates one chunk and writes it to disk. Returns false when the job
-  /// must stop.
   Future<bool> _translateChunk({
     required Translator translator,
     required int chapter,
@@ -416,17 +546,15 @@ class TranslationManager extends ChangeNotifier {
     );
     if (result == null) return false;
 
-    // Substitute any spelling the user has already corrected once, so a
-    // fixed drift cannot reappear later in the book. Costs no API call.
     final String text =
-        useGlossary ? GlossaryTools.autoCorrect(result.text, glossary) : result.text;
+        useGlossary ? GlossaryTools.autoCorrect(result.text, glossary, piece) : result.text;
     await writeTextAtomic(AppDirs.chunkFile(bookId, chapter, chunk), text);
 
     bool glossaryChanged = false;
     for (final GlossaryTerm term in result.terms) {
       if (glossary.addIfNew(term)) glossaryChanged = true;
     }
-    if (glossaryChanged) _requestGlossarySave();
+    if (glossaryChanged) _saveGlossaryInBackground();
 
     final String key = '$chapter:$chunk';
     if (result.flagged) {
@@ -437,11 +565,6 @@ class TranslationManager extends ChangeNotifier {
     return true;
   }
 
-  /// Translates a piece and checks the reply. A reply that is cut off, far too
-  /// long, far too short, repeating itself or left in Chinese is retried as two
-  /// shorter pieces, because small models fail on length. When a piece cannot
-  /// be split further the best text is kept and flagged, rather than stopping a
-  /// job that may have a thousand chapters left.
   Future<_Piece?> _translateGuarded({
     required Translator translator,
     required String piece,
@@ -465,8 +588,6 @@ class TranslationManager extends ChangeNotifier {
             : checkOutput(piece, out.text);
     if (problem == null) return _Piece(out.text, out.newTerms, false);
 
-    // A blocked passage usually hinges on one sentence, so keep halving to
-    // isolate it instead of losing the whole chunk.
     final int maxDepth = out.blocked ? 4 : 2;
     final int minPiece = out.blocked ? 120 : 400;
     if (depth < maxDepth && piece.length >= minPiece) {
@@ -510,9 +631,6 @@ class TranslationManager extends ChangeNotifier {
       }
     }
 
-    // Nothing came back at all: keep the source under a marker so the gap is
-    // visible in the export, and flag it so it can be redone, for example with
-    // another provider.
     if (out.blocked || out.text.trim().isEmpty) {
       return _Piece(
         "[Not translated: the provider blocked this passage]\n$piece",
@@ -521,8 +639,6 @@ class TranslationManager extends ChangeNotifier {
       );
     }
 
-    // Cannot split further. Keep what there is, tidy obvious loops, and flag it
-    // so the user can redo it later. Terms from a bad reply are not trusted.
     final bool looped = out.truncated ||
         problem == 'was repeating itself' ||
         problem == 'was far longer than the source';
@@ -530,8 +646,6 @@ class TranslationManager extends ChangeNotifier {
     return _Piece(kept.isEmpty ? out.text : kept, <GlossaryTerm>[], true);
   }
 
-  /// One request with the retry and backoff policy for transient failures.
-  /// Returns null when the job must stop.
   Future<TrOut?> _callWithRetry({
     required Translator translator,
     required String piece,
@@ -552,8 +666,6 @@ class TranslationManager extends ChangeNotifier {
           glossary: terms,
         );
 
-        // Count every request, including ones whose reply is then discarded:
-        // they cost real tokens and time.
         final int elapsed = DateTime.now().millisecondsSinceEpoch - began;
         state.msSpent += elapsed;
         state.tokensIn += out.tokensIn;
@@ -579,7 +691,6 @@ class TranslationManager extends ChangeNotifier {
         currentInfo = 'Retrying in ${waitSeconds}s (attempt $attempt) · $message';
         notifyListeners();
 
-        // Sleep in small slices so pause and stop stay responsive.
         int waited = 0;
         while (waited < waitSeconds * 1000) {
           if (_shouldStop()) {
@@ -594,8 +705,6 @@ class TranslationManager extends ChangeNotifier {
     }
   }
 
-  /// Where to cut a piece in two: the paragraph or sentence break nearest the
-  /// middle.
   int _splitPoint(String piece) {
     final int mid = piece.length ~/ 2;
     int best = -1;
@@ -624,7 +733,6 @@ class TranslationManager extends ChangeNotifier {
     return best;
   }
 
-  /// Marks every flagged chunk as not done so the next run translates it again.
   Future<void> redoFlagged() async {
     if (_loopActive || state.suspect.isEmpty) return;
 
@@ -643,7 +751,6 @@ class TranslationManager extends ChangeNotifier {
     }
     state.suspect.clear();
 
-    // A flagged chunk outside a partial selection would otherwise be skipped.
     if (state.selection.isNotEmpty) {
       state.selection.addAll(touched);
       _invalidateScope();
@@ -655,7 +762,6 @@ class TranslationManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Tail of the previously translated chunk, used for stylistic continuity.
   Future<String> _previousTail(
     int chapter,
     int chunk,
@@ -666,8 +772,6 @@ class TranslationManager extends ChangeNotifier {
     int prevChapter = chapter;
     int prevChunk = chunk - 1;
     if (prevChunk < 0) {
-      // Step back to the previous chapter the user actually selected, so a
-      // gap in the selection does not pull in unrelated context.
       final int position = queue.indexOf(chapter);
       if (position <= 0) return '';
       prevChapter = queue[position - 1];
@@ -686,9 +790,6 @@ class TranslationManager extends ChangeNotifier {
     return text.substring(safeCut(text, text.length - contextChars));
   }
 
-  // ----------------------------------------------------------------- reading
-
-  /// Reads back the finished translation, in order.
   Future<String> buildTranslation(BookMeta meta) async {
     final StringBuffer out = StringBuffer();
     for (int chapter = 0; chapter < meta.chapterCount; chapter++) {
@@ -712,13 +813,11 @@ class TranslationManager extends ChangeNotifier {
   bool chapterComplete(int chapter) => state.chapters[chapter]?.complete ?? false;
 }
 
-/// A translated piece, possibly stitched from two halves.
 class _Piece {
   _Piece(this.text, this.terms, this.flagged);
 
   final String text;
   final List<GlossaryTerm> terms;
 
-  /// True when the reply still looked wrong after every retry.
   final bool flagged;
 }

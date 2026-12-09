@@ -6,7 +6,6 @@ import '../models.dart';
 import '../services/library.dart';
 import 'common.dart';
 
-/// Picks a folder, lists the books inside it, and imports the chosen ones.
 class ScanScreen extends StatefulWidget {
   const ScanScreen({super.key});
 
@@ -28,8 +27,7 @@ class _ScanScreenState extends State<ScanScreen> {
   @override
   void initState() {
     super.initState();
-    // A name that is already in the library, so the same book is not imported
-    // twice by accident.
+
     for (final BookMeta b in _lib.books) {
       _already.add(b.title.toLowerCase());
     }
@@ -52,7 +50,6 @@ class _ScanScreenState extends State<ScanScreen> {
       return;
     }
     if (tree == null || !mounted) {
-      // Cancelled at the picker, so there is nothing to show here.
       if (mounted && _found.isEmpty) Navigator.of(context).pop();
       return;
     }
@@ -83,7 +80,7 @@ class _ScanScreenState extends State<ScanScreen> {
       _scanning = false;
       _selected
         ..clear()
-        // Pre-tick everything not already in the library.
+
         ..addAll(files.where((ScannedFile f) => !_isKnown(f)).map((ScannedFile f) => f.uri));
       _status = files.isEmpty
           ? 'No TXT, EPUB, Markdown or PDF files in that folder.'
@@ -117,7 +114,6 @@ class _ScanScreenState extends State<ScanScreen> {
         await _lib.importFile(staged, (String _) {});
         done++;
       } catch (_) {
-        // One bad file should not stop the rest of the batch.
         failed.add(f.name);
       }
     }
