@@ -2,7 +2,6 @@ import 'dart:typed_data';
 
 import 'package:flutter/services.dart';
 
-/// Thin wrapper around the single platform channel used by the app.
 class Native {
   Native._();
 
@@ -20,7 +19,6 @@ class Native {
     }
   }
 
-  /// Opens the system document picker. Returns null when the user cancels.
   static Future<PickedFile?> pickFile() async {
     final Map<Object?, Object?>? res =
         await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
@@ -32,13 +30,10 @@ class Native {
     );
   }
 
-  /// Opens the system folder picker. Returns the tree URI, or null when the
-  /// user cancels.
   static Future<String?> pickFolder() async {
     return _channel.invokeMethod<String>('pickFolder');
   }
 
-  /// Walks a picked folder for TXT, EPUB, MD and PDF files.
   static Future<List<ScannedFile>> scanFolder(String tree) async {
     final List<Object?>? out = await _channel.invokeMethod<List<Object?>>(
       'scanFolder',
@@ -58,7 +53,6 @@ class Native {
     return files;
   }
 
-  /// Copies one scanned file into the cache so it can be imported.
   static Future<PickedFile?> copyUri(String uri) async {
     final Map<Object?, Object?>? res = await _channel.invokeMethod<Map<Object?, Object?>>(
       'copyUri',
@@ -72,13 +66,23 @@ class Native {
     );
   }
 
-  /// Decodes bytes with a JVM charset (used for GB18030 / Big5).
   static Future<String> decodeBytes(Uint8List bytes, String charset) async {
     final String? out = await _channel.invokeMethod<String>('decodeBytes', {
       'bytes': bytes,
       'charset': charset,
     });
     return out ?? '';
+  }
+
+  static Future<String> transcodeToUtf8(String path, String charset) async {
+    final String? out = await _channel.invokeMethod<String>('transcodeToUtf8', {
+      'path': path,
+      'charset': charset,
+    });
+    if (out == null || out.isEmpty) {
+      throw Exception('Could not convert the file to UTF-8.');
+    }
+    return out;
   }
 
   static Future<List<String>> zipList(String path) async {
@@ -113,8 +117,6 @@ class Native {
     await _channel.invokeMethod<bool>('pdfClose');
   }
 
-  /// Writes a UTF-8 text file into the public Download/NVT folder.
-  /// Returns the user-visible relative path.
   static Future<String> saveDownload(String name, String content) async {
     final String? out = await _channel.invokeMethod<String>('saveDownload', {
       'name': name,
@@ -127,7 +129,6 @@ class Native {
     try {
       await _channel.invokeMethod<bool>('keepScreenOn', {'on': on});
     } catch (_) {
-      // Not fatal.
     }
   }
 }
@@ -140,7 +141,6 @@ class PickedFile {
   final int size;
 }
 
-/// One book found while scanning a folder.
 class ScannedFile {
   const ScannedFile({required this.uri, required this.name, required this.size});
 

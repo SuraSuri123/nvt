@@ -6,6 +6,7 @@ import '../models.dart';
 import '../services/export.dart';
 import '../services/library.dart';
 import '../services/settings.dart';
+import '../services/tr_manager.dart';
 import 'common.dart';
 import 'paginator.dart';
 import 'pdf_screen.dart';
@@ -24,7 +25,6 @@ class LibraryScreen extends StatefulWidget {
 class _LibraryScreenState extends State<LibraryScreen> {
   final LibraryService _lib = LibraryService.i;
   bool _importing = false;
-  final ValueNotifier<String> _importStatus = ValueNotifier<String>('');
   bool _autoOpened = false;
 
   @override
@@ -37,10 +37,6 @@ class _LibraryScreenState extends State<LibraryScreen> {
   @override
   void dispose() {
     _lib.removeListener(_onChange);
-    // The import dialog listens to this notifier. It is always popped before
-    // this screen goes away, but guard anyway so a live listener can never
-    // outlive the notifier it depends on.
-    if (!_importing) _importStatus.dispose();
     super.dispose();
   }
 
@@ -69,46 +65,32 @@ class _LibraryScreenState extends State<LibraryScreen> {
       return;
     }
     if (picked == null) return;
+    final PickedFile file = picked;
+    if (!mounted) {
+      await deleteFileIfExists(file.path);
+      return;
+    }
 
     setState(() => _importing = true);
-    _importStatus.value = 'Reading file…';
-
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (BuildContext ctx) => AlertDialog(
-        title: const Text('Importing'),
-        content: Row(
-          children: <Widget>[
-            const SizedBox(
-              width: 20,
-              height: 20,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: ValueListenableBuilder<String>(
-                valueListenable: _importStatus,
-                builder: (BuildContext ctx, String value, Widget? _) => Text(value),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-
     BookMeta? meta;
     String? error;
     try {
-      meta = await _lib.importFile(picked, (String status) => _importStatus.value = status);
+      meta = await runWithProgress<BookMeta>(
+        context,
+        'Importing',
+        (void Function(String) report) {
+          report('Reading file…');
+          return _lib.importFile(file, report);
+        },
+      );
     } catch (e) {
       error = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      _importing = false;
     }
 
     if (!mounted) return;
-    Navigator.of(context).pop();
-    setState(() => _importing = false);
-
+    setState(() {});
     if (error != null) {
       snack(context, error);
       return;
@@ -187,10 +169,28 @@ class _LibraryScreenState extends State<LibraryScreen> {
       okLabel: 'Delete',
       destructive: true,
     );
-    if (!ok) return;
-    PaginationCache.clearBook(meta.id);
-    await _lib.delete(meta);
-    if (mounted) snack(context, 'Deleted');
+    if (!ok || !mounted) return;
+    final TranslationManager m = TranslationManager.instance;
+    if (m.bookId == meta.id && m.busy) {
+      snack(context, 'This book is being translated. Pause it first.');
+      return;
+    }
+    try {
+      final bool deleted = await runWithProgress<bool>(
+        context,
+        'Deleting',
+        (void Function(String) report) async {
+          if (!await m.forget(meta.id)) return false;
+          PaginationCache.clearBook(meta.id);
+          await _lib.delete(meta);
+          return true;
+        },
+      );
+      if (!mounted) return;
+      snack(context, deleted ? 'Deleted' : 'This book is being translated. Pause it first.');
+    } catch (e) {
+      if (mounted) snack(context, 'Could not delete: $e');
+    }
   }
 
   Future<void> _export(BookMeta meta) async {

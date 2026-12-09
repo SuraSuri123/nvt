@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 
 import '../core/util.dart';
 
-/// Page boundaries for one chapter at one particular layout size.
 class PageLayout {
   const PageLayout(this.starts, this.linesPerPage);
 
@@ -12,8 +11,6 @@ class PageLayout {
   final int linesPerPage;
 }
 
-/// Small LRU of computed layouts. Flipping back to a chapter you already read
-/// is then free instead of a fresh measuring pass.
 class PaginationCache {
   PaginationCache._();
 
@@ -45,11 +42,6 @@ class PaginationCache {
   }
 }
 
-/// Splits one chapter into page start offsets.
-///
-/// The whole chapter is laid out exactly once and the resulting line metrics
-/// are sliced into pages, so the cost is one text layout per chapter instead
-/// of one per page. Pages always break on a rendered line boundary.
 class Paginator {
   Paginator({
     required this.text,
@@ -72,7 +64,6 @@ class Paginator {
 
   PageLayout get layout => PageLayout(List<int>.of(starts), linesPerPage);
 
-  /// Reuses a previously computed layout.
   void adopt(PageLayout cached) {
     starts
       ..clear()
@@ -98,7 +89,6 @@ class Paginator {
       final List<ui.LineMetrics> metrics = painter.computeLineMetrics();
       if (metrics.isEmpty) return;
 
-      // forceStrutHeight makes every line the same height.
       double lineHeight = metrics.first.height;
       if (lineHeight <= 0) lineHeight = painter.preferredLineHeight;
       if (lineHeight <= 0) return;
@@ -121,8 +111,6 @@ class Paginator {
     }
   }
 
-  /// Text of one page. A leading newline is dropped so the page does not open
-  /// with a stray blank line; indentation is left alone.
   String pageText(int index) {
     if (index < 0 || index >= starts.length) return '';
     int start = starts[index];
@@ -134,7 +122,6 @@ class Paginator {
     return text.substring(start, end);
   }
 
-  /// Page that contains a character offset.
   int pageForOffset(int offset) {
     if (offset <= 0) return 0;
     for (int i = starts.length - 1; i >= 0; i--) {

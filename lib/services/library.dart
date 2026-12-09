@@ -1,7 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
-import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 
@@ -19,8 +18,7 @@ class LibraryService extends ChangeNotifier {
 
   final Map<String, String> _chapterCache = <String, String>{};
   final List<String> _cacheOrder = <String>[];
-  // Each translation lane holds a different chapter, and the reader prefetches
-  // its neighbours, so a four entry cache would thrash once lanes are in use.
+
   static const int _cacheLimit = 8;
 
   Future<void> init() async {
@@ -63,18 +61,14 @@ class LibraryService extends ChangeNotifier {
     notifyListeners();
   }
 
-  // ------------------------------------------------------------------ import
-
-  /// Imports a picked file. [progress] receives short status lines.
   Future<BookMeta> importFile(PickedFile picked, void Function(String) progress) async {
-    final String id = 'b${DateTime.now().millisecondsSinceEpoch}';
+    final String id = 'b${DateTime.now().microsecondsSinceEpoch}';
     final BookFormat format = formatFromName(picked.name);
     final String baseTitle = _titleFromFileName(picked.name);
 
-    await ensureDir(AppDirs.bookDir(id));
-    await ensureDir(AppDirs.chaptersDir(id));
-
     try {
+      await ensureDir(AppDirs.bookDir(id));
+      await ensureDir(AppDirs.chaptersDir(id));
       BookMeta meta;
       switch (format) {
         case BookFormat.pdf:
@@ -96,14 +90,12 @@ class LibraryService extends ChangeNotifier {
       books.add(meta);
       _sort();
       notifyListeners();
-
-      if (format != BookFormat.pdf) {
-        await deleteFileIfExists(picked.path);
-      }
       return meta;
     } catch (_) {
       await deleteDirIfExists(AppDirs.bookDir(id));
       rethrow;
+    } finally {
+      await deleteFileIfExists(picked.path);
     }
   }
 
@@ -155,42 +147,42 @@ class LibraryService extends ChangeNotifier {
     BookFormat format,
     void Function(String) progress,
   ) async {
-    final Uint8List bytes = await File(picked.path).readAsBytes();
-    if (bytes.isEmpty) throw Exception('The file is empty.');
+    if (await File(picked.path).length() == 0) throw Exception('The file is empty.');
     progress('Detecting encoding…');
-    final String text = await decodeAuto(bytes);
-    if (text.trim().isEmpty) throw Exception('No readable text was found.');
+    final FileEncoding encoding = await detectFileEncoding(picked.path);
+
+    String utf8Path = picked.path;
+    if (!encoding.isUtf8) {
+      progress('Converting from ${encoding.charset}…');
+      utf8Path = await Native.transcodeToUtf8(picked.path, encoding.charset);
+    }
 
     progress('Splitting chapters…');
-    final List<(String, String)> chapters = await Isolate.run(
-      () => splitChaptersImpl(
-        SplitInput(text, format == BookFormat.md, 'Part'),
-      ),
+    final TextImportJob job = TextImportJob(
+      sourcePath: utf8Path,
+      skipBytes: encoding.isUtf8 ? encoding.skipBytes : 0,
+      chaptersDir: AppDirs.chaptersDir(id),
+      isMarkdown: format == BookFormat.md,
+      fallbackTitle: 'Part',
     );
-    if (chapters.isEmpty) throw Exception('No readable text was found.');
-
-    return _writeChapters(id, title, '', format, chapters, progress);
+    final (List<String>, List<int>) result;
+    try {
+      result = await Isolate.run(() => importTextFile(job));
+    } finally {
+      if (utf8Path != picked.path) await deleteFileIfExists(utf8Path);
+    }
+    if (result.$1.isEmpty) throw Exception('No readable text was found.');
+    return _newMeta(id, title, '', format, result.$1, result.$2);
   }
 
-  Future<BookMeta> _writeChapters(
+  BookMeta _newMeta(
     String id,
     String title,
     String author,
     BookFormat format,
-    List<(String, String)> chapters,
-    void Function(String) progress,
-  ) async {
-    final List<String> titles = <String>[];
-    final List<int> lens = <int>[];
-    for (int index = 0; index < chapters.length; index++) {
-      final (String, String) pair = chapters[index];
-      await writeTextAtomic(AppDirs.chapterFile(id, index), pair.$2);
-      titles.add(pair.$1);
-      lens.add(pair.$2.length);
-      if (index % 25 == 0) {
-        progress('Saving chapter ${index + 1} of ${chapters.length}…');
-      }
-    }
+    List<String> titles,
+    List<int> lens,
+  ) {
     final int now = DateTime.now().millisecondsSinceEpoch;
     return BookMeta(
       id: id,
@@ -219,7 +211,6 @@ class LibraryService extends ChangeNotifier {
     final List<String> entries = await Native.zipList(path);
     if (entries.isEmpty) throw Exception('This EPUB appears to be empty.');
 
-    // 1. container.xml points at the OPF package file.
     String opfPath = '';
     if (entries.contains('META-INF/container.xml')) {
       final String container =
@@ -261,7 +252,6 @@ class LibraryService extends ChangeNotifier {
       author = decodeEntities(authorMatch.group(1)!.replaceAll(RegExp(r'<[^>]*>'), '')).trim();
     }
 
-    // 2. manifest: id -> href
     final Map<String, String> manifest = <String, String>{};
     for (final String tag in tagsNamed(opf, 'item')) {
       final String? itemId = attrOf(tag, 'id');
@@ -270,7 +260,6 @@ class LibraryService extends ChangeNotifier {
       manifest[itemId] = resolveHref(opfPath, href);
     }
 
-    // 3. spine: reading order
     final List<String> spine = <String>[];
     final RegExp spineRe = RegExp(r'<\s*spine[^>]*>([\s\S]*?)<\s*/\s*spine\s*>',
         caseSensitive: false);
@@ -294,10 +283,10 @@ class LibraryService extends ChangeNotifier {
     }
     if (spine.isEmpty) throw Exception('This EPUB has no readable sections.');
 
-    // 4. titles from the navigation document, when present.
     final Map<String, String> navTitles = await _epubNavTitles(path, entries, manifest, opfPath);
 
-    final List<(String, String)> chapters = <(String, String)>[];
+    final List<String> titles = <String>[];
+    final List<int> lens = <int>[];
     for (int index = 0; index < spine.length; index++) {
       final String href = spine[index];
       if (!entries.contains(href)) continue;
@@ -322,15 +311,24 @@ class LibraryService extends ChangeNotifier {
         }
       }
       if (chapterTitle.isEmpty) {
-        chapterTitle = body.split('\n').first.trim();
+        final int nl = body.indexOf('\n');
+        chapterTitle = (nl < 0 ? body : body.substring(0, nl)).trim();
       }
-      if (chapterTitle.isEmpty) chapterTitle = 'Section ${chapters.length + 1}';
+      if (chapterTitle.isEmpty) chapterTitle = 'Section ${titles.length + 1}';
       if (chapterTitle.length > 60) chapterTitle = chapterTitle.substring(0, 60);
-      chapters.add((chapterTitle, body));
+
+      for (final ChapterBound part
+          in capBounds(body, <ChapterBound>[(chapterTitle, 0, body.length)])) {
+        final String text = body.substring(part.$2, part.$3).trim();
+        if (text.isEmpty) continue;
+        await writeTextAtomic(AppDirs.chapterFile(id, titles.length), text);
+        titles.add(part.$1);
+        lens.add(text.length);
+      }
     }
 
-    if (chapters.isEmpty) throw Exception('No readable text was found in this EPUB.');
-    return _writeChapters(id, title, author, BookFormat.epub, chapters, progress);
+    if (titles.isEmpty) throw Exception('No readable text was found in this EPUB.');
+    return _newMeta(id, title, author, BookFormat.epub, titles, lens);
   }
 
   Future<Map<String, String>> _epubNavTitles(
@@ -369,7 +367,6 @@ class LibraryService extends ChangeNotifier {
           if (text.isNotEmpty && !out.containsKey(key)) out[key] = text;
         }
       } catch (_) {
-        // Ignore a broken table of contents.
       }
     }
 
@@ -388,24 +385,19 @@ class LibraryService extends ChangeNotifier {
           if (text.isNotEmpty && !out.containsKey(key)) out[key] = text;
         }
       } catch (_) {
-        // Ignore.
       }
     }
     return out;
   }
-
-  // ------------------------------------------------------------------ delete
 
   Future<void> delete(BookMeta meta) async {
     await deleteDirIfExists(AppDirs.bookDir(meta.id));
     books.removeWhere((BookMeta b) => b.id == meta.id);
     _chapterCache.removeWhere((String key, String value) => key.startsWith('${meta.id}|'));
     _cacheOrder.removeWhere((String key) => key.startsWith('${meta.id}|'));
-    _trFractionCache.remove(meta.id);
+    invalidateTranslatedFraction(meta.id);
     notifyListeners();
   }
-
-  // ------------------------------------------------------------------ reading
 
   Future<String> readChapter(String bookId, int index) async {
     final String key = '$bookId|$index';
@@ -438,7 +430,6 @@ class LibraryService extends ChangeNotifier {
     _trTextOrder.removeWhere((String k) => k.startsWith(prefix));
   }
 
-  /// The saved job state for a book, parsed once and kept.
   Future<JobState?> _trState(String bookId) async {
     final JobState? hit = _trStateCache[bookId];
     if (hit != null) return hit;
@@ -449,8 +440,6 @@ class LibraryService extends ChangeNotifier {
     return state;
   }
 
-  /// The English text of one chapter, built from the chunks already finished.
-  /// Empty when that chapter has not been translated at all.
   Future<String> readTranslatedChapter(String bookId, int chapter) async {
     final String key = '$bookId|$chapter';
     final String? hit = _trTextCache[key];
@@ -483,9 +472,6 @@ class LibraryService extends ChangeNotifier {
     return out;
   }
 
-  /// Fraction of the book that has a saved translation, 0 when none.
-  /// Cached: reading and parsing state.json for a thousand chapter book is far
-  /// too slow to do while a list is scrolling.
   Future<double> translatedFraction(BookMeta meta) async {
     final double? hit = _trFractionCache[meta.id];
     if (hit != null) return hit;

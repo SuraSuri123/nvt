@@ -220,7 +220,6 @@ int _withRed(int argb, int v) => (argb & 0xFF00FFFF) | (v << 16);
 int _withGreen(int argb, int v) => (argb & 0xFFFF00FF) | (v << 8);
 int _withBlue(int argb, int v) => (argb & 0xFFFFFF00) | v;
 
-/// Background and foreground for the current reader theme.
 (Color, Color) readerColors(ReaderSettings r, ThemeData theme) {
   switch (r.theme) {
     case ReaderTheme.light:

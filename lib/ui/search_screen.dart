@@ -48,8 +48,6 @@ class _SearchScreenState extends State<SearchScreen> {
       _status = 'Searching…';
     });
 
-    // Case folding only matters when the query has Latin letters. Chinese
-    // queries skip it, which avoids copying every chapter just to lowercase it.
     final bool foldCase = RegExp(r'[A-Za-z]').hasMatch(query);
     final String needle = foldCase ? query.toLowerCase() : query;
 

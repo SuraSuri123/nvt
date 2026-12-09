@@ -5,8 +5,6 @@ import '../core/util.dart';
 import '../models.dart';
 import '../services/tr_manager.dart';
 
-/// Lets the user pick exactly which chapters a translation job covers.
-/// Returns the chosen set, or null when the user backs out.
 class ChapterSelectScreen extends StatefulWidget {
   const ChapterSelectScreen({
     super.key,
@@ -16,7 +14,6 @@ class ChapterSelectScreen extends StatefulWidget {
 
   final BookMeta meta;
 
-  /// Currently selected chapters. Empty means the whole book.
   final Set<int> initial;
 
   @override
@@ -31,7 +28,7 @@ class _ChapterSelectScreenState extends State<ChapterSelectScreen> {
   @override
   void initState() {
     super.initState();
-    // An empty stored selection means everything, so show it that way.
+
     _selected = widget.initial.isEmpty
         ? <int>{for (int i = 0; i < widget.meta.chapterCount; i++) i}
         : <int>{...widget.initial};
@@ -50,7 +47,6 @@ class _ChapterSelectScreenState extends State<ChapterSelectScreen> {
   List<int> _visible = <int>[];
   int _selectedChars = 0;
 
-  /// Recomputed only when the filter changes, not on every frame.
   void _rebuildVisible() {
     final List<int> out = <int>[];
     for (int i = 0; i < _count; i++) {
@@ -63,7 +59,6 @@ class _ChapterSelectScreenState extends State<ChapterSelectScreen> {
     _visible = out;
   }
 
-  /// Recomputed only when the selection changes.
   void _recount() {
     int n = 0;
     for (final int c in _selected) {
@@ -128,7 +123,6 @@ class _ChapterSelectScreenState extends State<ChapterSelectScreen> {
   }
 
   void _save() {
-    // Everything selected is stored as "whole book".
     Navigator.of(context).pop(_selected.length == _count ? <int>{} : _selected);
   }
 
@@ -260,12 +254,6 @@ class _ChapterSelectScreenState extends State<ChapterSelectScreen> {
   }
 }
 
-/// Asks for a first and last chapter number.
-///
-/// This is a widget rather than an inline `showDialog` builder so the two
-/// controllers are disposed by the framework when the route unmounts. Disposing
-/// them right after the `await` returns happens while the dialog is still
-/// animating away, which crashes the fields.
 class _RangeDialog extends StatefulWidget {
   const _RangeDialog({required this.count});
 

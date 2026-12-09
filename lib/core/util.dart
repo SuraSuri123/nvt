@@ -24,18 +24,19 @@ class AppDirs {
   static String trStateFile(String id) => pjoin(trDir(id), 'state.json');
   static String glossaryFile(String id) => pjoin(trDir(id), 'g.json');
   static String pdfFile(String id) => pjoin(bookDir(id), 'book.pdf');
+  static String undoDir(String id) => pjoin(trDir(id), 'undo');
 
-  static String chapterFile(String id, int index) {
-    final String n = index.toString().padLeft(6, '0');
-    return pjoin(chaptersDir(id), '$n.txt');
-  }
+  static String chapterFile(String id, int index) =>
+      pjoin(chaptersDir(id), chapterFileName(index));
 
-  static String chunkFile(String id, int chapter, int chunk) {
-    final String c = chapter.toString().padLeft(6, '0');
-    final String k = chunk.toString().padLeft(3, '0');
-    return pjoin(trDir(id), 't_${c}_$k.txt');
-  }
+  static String chunkFile(String id, int chapter, int chunk) =>
+      pjoin(trDir(id), chapterChunkName(chapter, chunk));
 }
+
+String chapterChunkName(int chapter, int chunk) =>
+    't_${chapter.toString().padLeft(6, '0')}_${chunk.toString().padLeft(3, '0')}.txt';
+
+String chapterFileName(int index) => '${index.toString().padLeft(6, '0')}.txt';
 
 Future<void> ensureDir(String path) async {
   final Directory dir = Directory(path);
@@ -46,11 +47,6 @@ Future<void> ensureDir(String path) async {
 
 int _tmpCounter = 0;
 
-/// Writes text through a temporary file so a crash cannot leave a half file.
-///
-/// The temporary name is unique per call. With several translation lanes
-/// running, two writes to the same target can overlap; sharing one `.tmp`
-/// path would make them clobber each other and the second rename would throw.
 Future<void> writeTextAtomic(String path, String text) async {
   final String unique = '${DateTime.now().microsecondsSinceEpoch}_${_tmpCounter++}';
   final File tmp = File('$path.$unique.tmp');
@@ -61,7 +57,6 @@ Future<void> writeTextAtomic(String path, String text) async {
     try {
       if (await tmp.exists()) await tmp.delete();
     } catch (_) {
-      // Nothing more to do; the target is untouched either way.
     }
     rethrow;
   }
@@ -103,7 +98,6 @@ Future<void> deleteDirIfExists(String path) async {
       await dir.delete(recursive: true);
     }
   } catch (_) {
-    // Ignore.
   }
 }
 
@@ -114,7 +108,6 @@ Future<void> deleteFileIfExists(String path) async {
       await file.delete();
     }
   } catch (_) {
-    // Ignore.
   }
 }
 
@@ -173,12 +166,11 @@ String todayString() {
   return '${now.year}-${two(now.month)}-${two(now.day)} ${two(now.hour)}:${two(now.minute)}';
 }
 
-/// Clamps an index so it never splits a UTF-16 surrogate pair.
 int safeCut(String text, int index) {
   if (index <= 0) return 0;
   if (index >= text.length) return text.length;
   final int unit = text.codeUnitAt(index);
-  // Low surrogate: step back one so the pair stays together.
+
   if (unit >= 0xDC00 && unit <= 0xDFFF) return index - 1;
   return index;
 }

@@ -39,7 +39,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
   late bool _translated;
   int _textLength = 0;
 
-  /// Where to land after a mode switch, as a fraction of the chapter.
   double _entryFraction = 0;
 
   @override
@@ -102,8 +101,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
     _scheduleSave();
   }
 
-  /// Switches between the source text and the translation, landing at roughly
-  /// the same place in the chapter rather than back at the top.
   void _toggleTranslation() {
     final double fraction =
         _textLength > 0 ? (_offset / _textLength).clamp(0.0, 1.0).toDouble() : 0.0;
@@ -167,19 +164,31 @@ class _ReaderScreenState extends State<ReaderScreen> {
     if (mounted) snack(context, 'Bookmark added');
   }
 
-  /// Queues just the chapter currently open, then shows the job screen.
   Future<void> _translateThisChapter() async {
     final TranslationManager m = TranslationManager.instance;
-    if (m.busy && m.bookId != widget.meta.id) {
-      snack(context, 'Another book is being translated right now.');
-      return;
-    }
     if (m.isRunning) {
-      snack(context, 'Pause the running job before changing its scope.');
+      snack(
+        context,
+        m.bookId == widget.meta.id
+            ? 'Pause the job and let it finish its current chunk first.'
+            : 'Another book is being translated right now.',
+      );
       return;
     }
-    await m.load(widget.meta);
-    await m.setSelection(<int>{_chapter});
+    final int chapter = _chapter;
+    try {
+      if (m.bookId != widget.meta.id) await m.settle();
+      await m.load(widget.meta);
+      if (!mounted) return;
+      if (m.bookId != widget.meta.id || m.busy || m.isRunning) {
+        snack(context, 'Translation is busy. Try again in a moment.');
+        return;
+      }
+      await m.setSelection(<int>{chapter});
+    } catch (e) {
+      if (mounted) snack(context, 'Could not open this book for translation: $e');
+      return;
+    }
     if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -442,8 +451,6 @@ class _ReaderScreenState extends State<ReaderScreen> {
   }
 }
 
-// --------------------------------------------------------------- chapter view
-
 class _ChapterHandle {
   _ChapterHandle(this.jumpToPage);
 
@@ -472,25 +479,18 @@ class _ChapterView extends StatefulWidget {
   final String bookId;
   final int chapter;
 
-  /// Identifies the geometry and text settings this layout was measured for.
   final String layoutKey;
 
-  /// Show the English translation rather than the source text.
   final bool translated;
 
-  /// Where to open the chapter: a character offset, -1 for the last page, or
-  /// -2 to use [entryFraction] instead.
   final int initialOffset;
 
-  /// Position within the chapter, 0 to 1, used when initialOffset is -2.
   final double entryFraction;
   final ReaderSettings settings;
   final Color foreground;
   final void Function(_ChapterHandle) onReady;
   final void Function(int offset, int page, int pages) onProgress;
 
-  /// Reports the length of the text actually shown, so the reader can map the
-  /// position onto the other language when the mode is switched.
   final void Function(int length) onTextLength;
   final VoidCallback? onNextChapter;
   final VoidCallback? onPrevChapter;
@@ -562,8 +562,6 @@ class _ChapterViewState extends State<_ChapterView> {
         height: height > 40 ? height : 40,
       );
 
-      // Measuring is the expensive part, so reuse it whenever the chapter and
-      // the layout are unchanged.
       final PageLayout? cached = PaginationCache.get(widget.layoutKey);
       if (cached != null) {
         paginator.adopt(cached);
@@ -603,8 +601,6 @@ class _ChapterViewState extends State<_ChapterView> {
     }
   }
 
-  /// Pulls the next and previous chapter into the text cache so a chapter
-  /// turn does not have to hit storage.
   void _warmNeighbours() {
     final LibraryService lib = LibraryService.i;
     Future<String> read(int c) => widget.translated

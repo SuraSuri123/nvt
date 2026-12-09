@@ -6,7 +6,6 @@ import '../core/textproc.dart';
 import '../core/util.dart';
 import '../models.dart';
 
-/// An English form the model appears to have used instead of the glossary one.
 class TermVariant {
   const TermVariant({
     required this.text,
@@ -14,18 +13,12 @@ class TermVariant {
     required this.global,
   });
 
-  /// The candidate spelling, e.g. "Vinnie".
   final String text;
 
-  /// Chunks where the term was expected but missing, and this appeared.
   final int inMisses;
 
-  /// Chunks anywhere in the book that contain this string.
   final int global;
 
-  /// How exclusive this candidate is to the chunks that are missing the term.
-  /// A real alternative rendering appears almost only there; a common English
-  /// word appears everywhere.
   double get exclusivity => global <= 0 ? 0 : inMisses / global;
 
   double get score => inMisses * exclusivity;
@@ -33,7 +26,6 @@ class TermVariant {
   bool get confident => inMisses >= 3 && exclusivity >= 0.7;
 }
 
-/// One thing worth telling the user about their glossary.
 class GlossaryIssue {
   const GlossaryIssue({
     required this.kind,
@@ -45,32 +37,23 @@ class GlossaryIssue {
     this.variants = const <TermVariant>[],
   });
 
-  /// 'missing' — the English form is absent from a translation that should
-  /// contain it. 'similar' — two terms differ only by spacing or case.
-  /// 'shared' — two different Chinese terms translate to the same English.
   final String kind;
   final String title;
   final String detail;
 
-  /// Set for 'missing' issues so the UI can act on the term.
   final String zh;
   final String en;
   final int chapter;
 
-  /// Ranked guesses at what the model wrote instead.
   final List<TermVariant> variants;
 
   TermVariant? get best => variants.isEmpty ? null : variants.first;
 }
 
-/// Capitalised runs of up to three words: how transliterated names look.
 final RegExp _capitalRun = RegExp(
   "[A-Z][A-Za-z'\u2019\\-]+(?:\\s+[A-Z][A-Za-z'\u2019\\-]+){0,2}",
 );
 
-/// Words that are capitalised because a sentence started, not because they name
-/// anything. The exclusivity score filters most of these out anyway; this is a
-/// cheap safety net for the top of the ranking.
 const Set<String> _sentenceStarters = <String>{
   'a', 'after', 'against', 'all', 'already', 'although', 'always', 'an', 'and',
   'another', 'any', 'as', 'at', 'back', 'because', 'before', 'behind', 'being',
@@ -95,10 +78,22 @@ const Set<String> _sentenceStarters = <String>{
   'yet', 'you', 'your', 'yours', 'yourself',
 };
 
+class Rewrite {
+  const Rewrite({
+    required this.from,
+    required this.to,
+    required this.forms,
+    this.expect = '',
+  });
+
+  final String from;
+  final String to;
+  final List<String> forms;
+  final String expect;
+}
+
 class GlossaryTools {
   GlossaryTools._();
-
-  // ------------------------------------------------------------------ export
 
   static String toText(Glossary glossary) {
     final List<GlossaryTerm> terms = glossary.terms.values.toList()
@@ -117,7 +112,6 @@ class GlossaryTools {
     return out.toString();
   }
 
-  /// Writes the glossary to Download/NVT and returns the visible path.
   static Future<String> export(BookMeta meta, Glossary glossary) async {
     if (glossary.terms.isEmpty) {
       throw Exception('The glossary is empty.');
@@ -126,16 +120,12 @@ class GlossaryTools {
     return Native.saveDownload(name, toText(glossary));
   }
 
-  // ------------------------------------------------------------------ import
-
   static List<String> _splitList(String value) => value
       .split(RegExp(r'[,\uFF0C]'))
       .map((String s) => s.trim())
       .where((String s) => s.isNotEmpty)
       .toList();
 
-  /// Parses the export format above. Also accepts the `中文=English|category`
-  /// shape the models emit, so a hand-written list works too.
   static List<GlossaryTerm> parse(String text) {
     final List<GlossaryTerm> out = <GlossaryTerm>[];
     for (final String rawLine in text.split('\n')) {
@@ -184,7 +174,6 @@ class GlossaryTools {
     return out;
   }
 
-  /// Reads a picked file, honouring Chinese encodings.
   static Future<List<GlossaryTerm>> readFile(String path) async {
     final Uint8List bytes = await File(path).readAsBytes();
     if (bytes.isEmpty) throw Exception('That file is empty.');
@@ -196,8 +185,6 @@ class GlossaryTools {
     return parsed;
   }
 
-  /// Merges terms in. With [overwrite] false, existing spellings are kept.
-  /// Returns how many were added and how many were changed.
   static (int, int) merge(
     Glossary glossary,
     List<GlossaryTerm> incoming, {
@@ -227,9 +214,6 @@ class GlossaryTools {
     return (added, updated);
   }
 
-  // ------------------------------------------------- retroactive rename
-
-  /// Whole-word matcher for an English name, tolerant of names with spaces.
   static RegExp wordPattern(String value) {
     final String escaped = RegExp.escape(value);
     final String head = RegExp(r'^\w').hasMatch(value) ? r'\b' : '';
@@ -237,27 +221,89 @@ class GlossaryTools {
     return RegExp('$head$escaped$tail');
   }
 
-  /// Rewrites [oldEn] to [newEn] in every chunk already translated.
-  ///
-  /// Editing a name in the glossary only changes what future chunks are told,
-  /// so without this the chapters already done keep the old spelling.
-  /// Returns the number of chunk files that changed.
-  static Future<int> renameInTranslations({
-    required String bookId,
+  static String _undoMarker(String bookId) => pjoin(AppDirs.undoDir(bookId), 'undo.json');
+  static String _undoGlossary(String bookId) => pjoin(AppDirs.undoDir(bookId), 'g.json');
+
+  static Future<bool> hasUndo(String bookId) => File(_undoMarker(bookId)).exists();
+
+  static Future<String> undoLabel(String bookId) async {
+    final Map<String, dynamic>? raw = await jsonRead(_undoMarker(bookId));
+    return (raw?['label'] as String?) ?? '';
+  }
+
+  static Future<void> clearUndo(String bookId) => deleteDirIfExists(AppDirs.undoDir(bookId));
+
+  static Future<void> beginUndo(String bookId, String label, Glossary current) async {
+    await clearUndo(bookId);
+    await ensureDir(AppDirs.undoDir(bookId));
+    await jsonWrite(_undoGlossary(bookId), current.toJson());
+    await jsonWrite(_undoMarker(bookId), <String, dynamic>{
+      'label': label,
+      'at': DateTime.now().millisecondsSinceEpoch,
+    });
+  }
+
+  static Future<Glossary?> readUndoGlossary(String bookId) async {
+    final Map<String, dynamic>? raw = await jsonRead(_undoGlossary(bookId));
+    return raw == null ? null : Glossary.fromJson(raw);
+  }
+
+  static Future<int> undo(String bookId) async {
+    if (!await hasUndo(bookId)) return 0;
+    final Directory dir = Directory(AppDirs.undoDir(bookId));
+    final List<File> chunks = <File>[];
+    File? glossaryCopy;
+    await for (final FileSystemEntity entry in dir.list()) {
+      if (entry is! File) continue;
+      final String name = entry.path.split('/').last;
+      if (name == 'g.json') {
+        glossaryCopy = entry;
+      } else if (name.startsWith('t_') && name.endsWith('.txt')) {
+        chunks.add(entry);
+      }
+    }
+    for (final File backup in chunks) {
+      final String name = backup.path.split('/').last;
+      await writeTextAtomic(pjoin(AppDirs.trDir(bookId), name), await backup.readAsString());
+    }
+    if (glossaryCopy != null) {
+      await writeTextAtomic(AppDirs.glossaryFile(bookId), await glossaryCopy.readAsString());
+    }
+    await clearUndo(bookId);
+    return chunks.length;
+  }
+
+  static Future<int> rewrite({
     required BookMeta meta,
     required JobState state,
-    required String oldEn,
-    required String newEn,
+    required List<Rewrite> edits,
+    required Future<String> Function(int chapter) readChapter,
+    Glossary? glossary,
     void Function(String)? progress,
   }) async {
-    if (oldEn.isEmpty || newEn.isEmpty || oldEn == newEn) return 0;
-    final RegExp pattern = wordPattern(oldEn);
+    final List<Rewrite> active = edits
+        .where((Rewrite e) =>
+            e.from.isNotEmpty && e.to.isNotEmpty && e.from != e.to && e.forms.isNotEmpty)
+        .toList();
+    if (active.isEmpty) return 0;
+    final List<RegExp> patterns =
+        active.map((Rewrite e) => wordPattern(e.from)).toList();
+    final List<RegExp?> expects = active
+        .map((Rewrite e) => e.expect.isEmpty ? null : wordPattern(e.expect))
+        .toList();
+
+    final String bookId = meta.id;
+    if (!await hasUndo(bookId)) {
+      throw StateError('beginUndo must be called before rewrite');
+    }
 
     int changed = 0;
     int seen = 0;
     for (int chapter = 0; chapter < meta.chapterCount; chapter++) {
       final ChapterPlan? plan = state.chapters[chapter];
-      if (plan == null) continue;
+      if (plan == null || plan.doneCount == 0) continue;
+      String? source;
+
       for (int chunk = 0; chunk < plan.chunkCount; chunk++) {
         if (!plan.done[chunk]) continue;
         seen++;
@@ -265,50 +311,85 @@ class GlossaryTools {
           progress('Checked $seen chunks, updated $changed…');
           await Future<void>.delayed(Duration.zero);
         }
+
         final String path = AppDirs.chunkFile(bookId, chapter, chunk);
-        final String text = await readTextFile(path);
-        if (text.isEmpty || !text.contains(oldEn)) continue;
-        final String replaced = text.replaceAll(pattern, newEn);
-        if (replaced == text) continue;
-        await writeTextAtomic(path, replaced);
+        final String original = await readTextFile(path);
+        if (original.isEmpty) continue;
+        if (!active.any((Rewrite e) => original.contains(e.from))) continue;
+
+        source ??= await readChapter(chapter);
+        if (chunk + 1 >= plan.cuts.length) continue;
+        final int start = plan.cuts[chunk];
+        final int end = plan.cuts[chunk + 1];
+        if (start < 0 || end > source.length || end <= start) continue;
+        final String slice = source.substring(start, end);
+
+        String text = original;
+        for (int i = 0; i < active.length; i++) {
+          final Rewrite e = active[i];
+          if (!e.forms.any((String f) => f.isNotEmpty && slice.contains(f))) continue;
+          final RegExp? expect = expects[i];
+          if (expect != null && expect.hasMatch(original)) continue;
+          if (glossary != null && _ownedElsewhere(glossary, e.from, e.forms, slice)) continue;
+          text = text.replaceAll(patterns[i], e.to);
+        }
+        if (text == original) continue;
+
+        final File backup = File(pjoin(AppDirs.undoDir(bookId), chapterChunkName(chapter, chunk)));
+        if (!await backup.exists()) {
+          await writeTextAtomic(backup.path, original);
+        }
+        await writeTextAtomic(path, text);
         changed++;
       }
     }
     return changed;
   }
 
-  // ------------------------------------------------------- auto correction
-
-  /// True when substituting [bad] for [good] is safe to do blindly.
   static bool safeSubstitution(String bad, String good) {
     if (bad.isEmpty || good.isEmpty || bad == good) return false;
     if (bad.length < 3) return false;
-    // Avoid pairs where one contains the other: replacing would either loop or
-    // eat part of the correct name.
+
     if (good.contains(bad) || bad.contains(good)) return false;
     return true;
   }
 
-  /// Applies every known wrong spelling in the glossary to a fresh
-  /// translation. This is what stops a drift the user already fixed from
-  /// coming back in later chapters, and it costs no API calls.
-  static String autoCorrect(String text, Glossary glossary) {
+  static bool _ownedElsewhere(
+    Glossary glossary,
+    String english,
+    List<String> forms,
+    String source,
+  ) {
+    final List<String> own = forms.where((String f) => f.isNotEmpty).toList()
+      ..sort((String a, String b) => b.length.compareTo(a.length));
+    String rest = source;
+    for (final String f in own) {
+      rest = rest.replaceAll(f, '\u0000');
+    }
+    for (final GlossaryTerm other in glossary.terms.values) {
+      if (other.en != english) continue;
+      if (forms.contains(other.zh)) continue;
+      if (other.appearsIn(rest)) return true;
+    }
+    return false;
+  }
+
+  static String autoCorrect(String text, Glossary glossary, String source) {
     if (text.isEmpty) return text;
     String out = text;
     for (final GlossaryTerm t in glossary.terms.values) {
       if (t.badForms.isEmpty) continue;
+      if (!t.appearsIn(source)) continue;
       for (final String bad in t.badForms) {
         if (!safeSubstitution(bad, t.en)) continue;
         if (!out.contains(bad)) continue;
+        if (_ownedElsewhere(glossary, bad, t.forms, source)) continue;
         out = out.replaceAll(wordPattern(bad), t.en);
       }
     }
     return out;
   }
 
-  // --------------------------------------------------------- consistency
-
-  /// Candidate names in a translated chunk.
   static List<String> extractCandidates(String text) {
     final Set<String> out = <String>{};
     for (final Match m in _capitalRun.allMatches(text)) {
@@ -330,7 +411,6 @@ class GlossaryTools {
     return out.toList();
   }
 
-  /// Static checks that need no file access.
   static List<GlossaryIssue> quickCheck(Glossary glossary) {
     final List<GlossaryIssue> out = <GlossaryIssue>[];
 
@@ -369,12 +449,6 @@ class GlossaryTools {
     return out;
   }
 
-  /// Reads back finished chunks, reports terms that are missing from their
-  /// translation, and works out what was most likely written instead.
-  ///
-  /// The guess comes from co-occurrence: a name the model substituted shows up
-  /// almost exclusively in the chunks that are missing the expected form,
-  /// whereas ordinary English words show up everywhere.
   static Future<List<GlossaryIssue>> deepScan({
     required BookMeta meta,
     required JobState state,
@@ -439,7 +513,6 @@ class GlossaryTools {
       }
     }
 
-    // Anything that is already a glossary spelling belongs to another entity.
     final Set<String> known = <String>{
       for (final GlossaryTerm t in terms) t.en.toLowerCase(),
     };
