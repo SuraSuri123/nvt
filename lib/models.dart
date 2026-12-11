@@ -1,9 +1,10 @@
-enum BookFormat { txt, epub, md, pdf }
+enum BookFormat { txt, epub, md, pdf, json }
 
 BookFormat formatFromName(String name) {
   final String lower = name.toLowerCase();
   if (lower.endsWith('.epub')) return BookFormat.epub;
   if (lower.endsWith('.pdf')) return BookFormat.pdf;
+  if (lower.endsWith('.json')) return BookFormat.json;
   if (lower.endsWith('.md') || lower.endsWith('.markdown')) return BookFormat.md;
   return BookFormat.txt;
 }
@@ -18,6 +19,8 @@ String formatLabel(BookFormat f) {
       return 'MD';
     case BookFormat.pdf:
       return 'PDF';
+    case BookFormat.json:
+      return 'JSON';
   }
 }
 

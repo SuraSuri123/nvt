@@ -81,7 +81,8 @@ class LibraryService extends ChangeNotifier {
           break;
         case BookFormat.txt:
         case BookFormat.md:
-          progress('Reading text…');
+        case BookFormat.json:
+          progress(format == BookFormat.json ? 'Reading JSON…' : 'Reading text…');
           meta = await _importText(id, picked, baseTitle, format, progress);
           break;
       }
@@ -157,17 +158,18 @@ class LibraryService extends ChangeNotifier {
       utf8Path = await Native.transcodeToUtf8(picked.path, encoding.charset);
     }
 
-    progress('Splitting chapters…');
+    progress(format == BookFormat.json ? 'Reading chapters…' : 'Splitting chapters…');
     final TextImportJob job = TextImportJob(
       sourcePath: utf8Path,
       skipBytes: encoding.isUtf8 ? encoding.skipBytes : 0,
       chaptersDir: AppDirs.chaptersDir(id),
       isMarkdown: format == BookFormat.md,
-      fallbackTitle: 'Part',
+      fallbackTitle: format == BookFormat.json ? 'Chapter' : 'Part',
     );
+    final bool isJson = format == BookFormat.json;
     final (List<String>, List<int>) result;
     try {
-      result = await Isolate.run(() => importTextFile(job));
+      result = await Isolate.run(() => isJson ? importJsonNovel(job) : importTextFile(job));
     } finally {
       if (utf8Path != picked.path) await deleteFileIfExists(utf8Path);
     }
