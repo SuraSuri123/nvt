@@ -156,6 +156,7 @@ class MainActivity : FlutterActivity() {
                 "text/markdown",
                 "application/pdf",
                 "application/epub+zip",
+                "application/json",
                 "application/octet-stream"
             )
         )
@@ -222,7 +223,7 @@ class MainActivity : FlutterActivity() {
                         val lower = name.lowercase()
                         val readable = lower.endsWith(".txt") || lower.endsWith(".epub") ||
                             lower.endsWith(".md") || lower.endsWith(".markdown") ||
-                            lower.endsWith(".pdf")
+                            lower.endsWith(".pdf") || lower.endsWith(".json")
                         if (!readable || size <= 0) continue
 
                         val item = HashMap<String, Any>()

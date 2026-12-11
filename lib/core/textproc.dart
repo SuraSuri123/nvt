@@ -425,6 +425,81 @@ Future<(List<String>, List<int>)> importTextFile(TextImportJob job) async {
   return (titles, lens);
 }
 
+int _jsonIndex(Object? v) {
+  if (v is num) return v.isFinite ? v.toInt() : 1 << 30;
+  if (v is String) return int.tryParse(v.trim()) ?? 1 << 30;
+  return 1 << 30;
+}
+
+String _jsonText(Object? v) => v is String ? v.trim() : '';
+
+Future<(List<String>, List<int>)> importJsonNovel(TextImportJob job) async {
+  String raw = await _readUtf8Normalized(job.sourcePath, job.skipBytes);
+  if (raw.isNotEmpty && raw.codeUnitAt(0) == 0xFEFF) raw = raw.substring(1);
+
+  final Object? root;
+  try {
+    root = jsonDecode(raw);
+  } on FormatException catch (e) {
+    throw Exception('This JSON file is not valid JSON: ${e.message}');
+  }
+  raw = '';
+
+  final Object? chapters = root is Map ? root['chapters'] : null;
+  final List<Object?> entries;
+  if (chapters is Map) {
+    entries = chapters.values.toList();
+  } else if (chapters is List) {
+    entries = chapters;
+  } else {
+    throw Exception('This JSON file has no "chapters" list, so NVT cannot read it.');
+  }
+
+  final List<(int, int, int, Map<dynamic, dynamic>)> items = <(int, int, int, Map<dynamic, dynamic>)>[];
+  for (int i = 0; i < entries.length; i++) {
+    final Object? e = entries[i];
+    if (e is! Map) continue;
+    if (_jsonText(e['content']).isEmpty) continue;
+    items.add((_jsonIndex(e['volumeIndex']), _jsonIndex(e['chapterIndex']), i, e));
+  }
+  if (items.isEmpty) {
+    throw Exception('No chapter in this JSON file has any "content" text.');
+  }
+  items.sort(((int, int, int, Map<dynamic, dynamic>) a, (int, int, int, Map<dynamic, dynamic>) b) {
+    if (a.$1 != b.$1) return a.$1.compareTo(b.$1);
+    if (a.$2 != b.$2) return a.$2.compareTo(b.$2);
+    return a.$3.compareTo(b.$3);
+  });
+
+  final Set<String> volumes = <String>{
+    for (final (int, int, int, Map<dynamic, dynamic>) item in items) _jsonText(item.$4['volume']),
+  };
+  final bool showVolume = volumes.length > 1;
+
+  final List<String> titles = <String>[];
+  final List<int> lens = <int>[];
+  for (final (int, int, int, Map<dynamic, dynamic>) item in items) {
+    final Map<dynamic, dynamic> e = item.$4;
+    final String body = _jsonText(e['content']).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+    String title = _jsonText(e['title']).replaceAll(RegExp(r'\s+'), ' ');
+    if (title.isEmpty) title = '${job.fallbackTitle} ${titles.length + 1}';
+    final String volume = _jsonText(e['volume']).replaceAll(RegExp(r'\s+'), ' ');
+    if (showVolume && volume.isNotEmpty && !title.startsWith(volume)) {
+      title = '$volume · $title';
+    }
+    if (title.length > 80) title = title.substring(0, safeCut(title, 80));
+
+    for (final ChapterBound b in capBounds(body, <ChapterBound>[(title, 0, body.length)])) {
+      final String piece = body.substring(b.$2, b.$3).trim();
+      if (piece.isEmpty) continue;
+      await writeTextAtomic(pjoin(job.chaptersDir, chapterFileName(titles.length)), piece);
+      titles.add(b.$1);
+      lens.add(piece.length);
+    }
+  }
+  return (titles, lens);
+}
+
 List<int> computeCuts(String text, int chunkChars) {
   final List<int> cuts = <int>[];
   final int size = chunkChars < 400 ? 400 : chunkChars;

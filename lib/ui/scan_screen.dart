@@ -83,7 +83,7 @@ class _ScanScreenState extends State<ScanScreen> {
 
         ..addAll(files.where((ScannedFile f) => !_isKnown(f)).map((ScannedFile f) => f.uri));
       _status = files.isEmpty
-          ? 'No TXT, EPUB, Markdown or PDF files in that folder.'
+          ? 'No TXT, EPUB, Markdown, PDF or JSON files in that folder.'
           : '${files.length} found';
     });
   }
@@ -205,7 +205,7 @@ class _ScanScreenState extends State<ScanScreen> {
                     message: _scanning
                         ? 'Reading the folder you picked.'
                         : 'Pick a folder and NVT will list every TXT, EPUB, '
-                            'Markdown and PDF inside it, including subfolders.',
+                            'Markdown, PDF and JSON file inside it, including subfolders.',
                   )
                 : ListView.builder(
                     itemCount: _found.length,

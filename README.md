@@ -135,9 +135,17 @@ work for a local model server on your LAN.
 | `.epub` | yes | yes |
 | `.md` | yes | yes |
 | `.pdf` | yes (rendered pages) | no |
+| `.json` | yes | yes |
 
 TXT encoding is detected automatically: BOM, then strict UTF-8, then GB18030
 versus Big5 scored by how much valid CJK each produces.
+
+A `.json` file is read as a chapter export shaped like
+`{"chapters": {"<id>": {"title", "volume", "content", "volumeIndex", "chapterIndex"}}}`
+(`chapters` may also be a list). Chapters are ordered by `volumeIndex`, then
+`chapterIndex`; every chapter with text is kept, author notes included. When the
+file spans more than one volume, the volume name is put in front of each title.
+The book is named after the file; rename it from the library menu.
 
 On import a book is split once into per-chapter files on disk. The reader and
 the translator only ever hold one chapter in memory, so a 10 MB novel opens
@@ -325,7 +333,7 @@ gets cut off, the job stops and tells you to raise it or lower the chunk size.
   the same place in the chapter rather than back at the top. A chapter with no
   translation yet says so instead of showing a blank page.
 - **Scan a folder**: the folder button in the library opens a folder picker and
-  lists every TXT, EPUB, Markdown and PDF inside it, subfolders included, so a
+  lists every TXT, EPUB, Markdown, PDF and JSON file inside it, subfolders included, so a
   whole shelf can be imported at once. Files whose names already match a book
   in the library are flagged and left unticked. The grant is remembered, so the
   same folder can be rescanned later without asking again. No storage
